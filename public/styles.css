@@ -563,6 +563,25 @@ textarea::placeholder, input::placeholder { color: var(--muted); opacity: 1; }
 .theme-switch input:checked + .switch-track .switch-thumb { background: var(--rail); }
 .switch-label { font-weight: 600; }
 
+.active-job-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  flex-wrap: wrap;
+  max-width: 1280px;
+  margin: 0 auto 18px;
+  padding: 11px 18px;
+  border-color: var(--line-strong);
+}
+.active-job-meta, .active-job-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.active-job-label { color: var(--ink); font-size: 13px; font-weight: 700; }
 .log-panel { margin-top: 19px; }
 .log-heading { padding-block: 12px; min-height: 60px; }
 .workspace-tools, .progress-wrap { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
@@ -839,7 +858,27 @@ body:has(dialog[open]) { overflow: hidden; }
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.toast-container { position: fixed; z-index: 15; right: 16px; bottom: 16px; display: grid; gap: 6px; }
+.toast-container {
+  position: fixed;
+  z-index: 15;
+  inset: auto 16px 16px auto;
+  display: grid;
+  justify-items: end;
+  gap: 6px;
+  width: auto;
+  max-width: calc(100vw - 32px);
+  height: auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+  pointer-events: none;
+}
+@supports selector(:popover-open) {
+  .toast-container[popover]:not(:popover-open) { display: none; }
+}
 .toast {
   max-width: min(430px, calc(100vw - 32px));
   padding: 9px 12px;
@@ -904,6 +943,7 @@ body:has(dialog[open]) { overflow: hidden; }
   .overview-actions .mini-btn { justify-content: center; }
   .textarea-wrap textarea { min-height: 127px; font-size: 16px; }
   .archive-toolbar, .sub-toolbar, .push-toolbar, .sub-history-bar { padding-inline: 12px; }
+  .active-job-banner { margin-bottom: 14px; padding: 10px 12px; }
   .data-panel:has(.archive-table-wrap:not(.hidden)) { overflow: hidden; }
 }
 @media (max-width: 390px) {

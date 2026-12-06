@@ -29,7 +29,8 @@
     "cli": "node ./cli.mjs",
     "doctor": "node ./cli.mjs doctor",
     "mcp": "node ./mcp-server.mjs",
-    "mcp:http": "node ./mcp-server.mjs --http --port 4546"
+    "mcp:http": "node ./mcp-server.mjs --http --port 4546",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=22.0.0"

@@ -29,11 +29,93 @@ const state = {
   digestPreviewData: null,
   digestPreviewFormat: "wx", // "wx" | "md"
   activeTab: "log",
+  isRunning: false,
+  toastPopoverOpen: false,
+  openDialogs: [],
 };
+
+function isToastPopoverOpen(container) {
+  if (typeof container?.matches === "function") {
+    try {
+      return container.matches(":popover-open");
+    } catch {}
+  }
+  return Boolean(state.toastPopoverOpen);
+}
+
+function getTopOpenDialog() {
+  state.openDialogs = state.openDialogs.filter((dlg) => dlg?.open);
+  if (state.openDialogs.length > 0) {
+    return state.openDialogs[state.openDialogs.length - 1];
+  }
+  const openDialogs = document.querySelectorAll?.("dialog[open]");
+  if (openDialogs && openDialogs.length > 0) {
+    return openDialogs[openDialogs.length - 1];
+  }
+  return document.querySelector?.("dialog[open]") || null;
+}
+
+function registerOpenDialog(dialog) {
+  if (!dialog) return;
+  state.openDialogs = state.openDialogs.filter((d) => d !== dialog && d?.open);
+  if (dialog.open) state.openDialogs.push(dialog);
+  if (!dialog._toastCloseBound && typeof dialog.addEventListener === "function") {
+    dialog._toastCloseBound = true;
+    dialog.addEventListener("close", () => {
+      state.openDialogs = state.openDialogs.filter((d) => d !== dialog && d?.open);
+      promoteToastContainer();
+    });
+  }
+}
+
+function promoteToastContainer({ ensureOpen = false } = {}) {
+  const container = $("toastContainer");
+  if (!container) return;
+
+  const topDialog = getTopOpenDialog();
+  const targetHost = topDialog || document.body;
+  if (targetHost && container.parentNode !== targetHost) {
+    if (isToastPopoverOpen(container) && typeof container.hidePopover === "function") {
+      try {
+        container.hidePopover();
+      } catch {}
+    }
+    state.toastPopoverOpen = false;
+    targetHost.appendChild(container);
+  }
+
+  if (typeof container.showPopover !== "function") return;
+
+  const hasToasts = container.childElementCount > 0;
+  const open = isToastPopoverOpen(container);
+  if (!hasToasts && !ensureOpen) {
+    if (open && typeof container.hidePopover === "function") {
+      try {
+        container.hidePopover();
+      } catch {}
+    }
+    state.toastPopoverOpen = false;
+    return;
+  }
+  if (open && topDialog && typeof container.hidePopover === "function") {
+    try {
+      container.hidePopover();
+      state.toastPopoverOpen = false;
+    } catch {}
+  }
+  if (!isToastPopoverOpen(container)) {
+    try {
+      container.showPopover();
+      state.toastPopoverOpen = true;
+    } catch {}
+  }
+}
 
 function openDialog(id) {
   const dialog = $(id);
   if (!dialog.open) dialog.showModal();
+  registerOpenDialog(dialog);
+  promoteToastContainer();
 }
 
 function nowTimeStr() {
@@ -43,11 +125,19 @@ function nowTimeStr() {
 }
 
 function showToast(msg) {
+  const container = $("toastContainer");
+  if (!container) return;
   const el = document.createElement("div");
   el.className = "toast";
   el.textContent = msg;
-  $("toastContainer").appendChild(el);
-  setTimeout(() => el.remove(), 2800);
+  promoteToastContainer({ ensureOpen: true });
+  container.appendChild(el);
+  setTimeout(() => {
+    el.remove();
+    if (container.childElementCount === 0) {
+      promoteToastContainer();
+    }
+  }, 2800);
 }
 
 function appendLog(message, level = "info", codeBlock = "") {
@@ -161,15 +251,25 @@ function collectOptions() {
   };
 }
 
+function updateActiveJobBanner() {
+  const running = Boolean(state.isRunning);
+  const banner = $("activeJobBanner");
+  if (banner) banner.classList.toggle("hidden", !running);
+  const viewLogBtn = $("btnViewRunningLog");
+  if (viewLogBtn) viewLogBtn.classList.toggle("hidden", !running || state.activeTab === "log");
+}
+
 function setRunningUi(running) {
+  state.isRunning = Boolean(running);
   const disableIds = ["btnPrimaryLeft", "btnParseInputs", "btnBatchDownload", "btnCleanLocalDir", "btnSyncAllSubs"];
   for (const id of disableIds) {
     const el = $(id);
-    if (el) el.disabled = running;
+    if (el) el.disabled = state.isRunning;
   }
-  $("btnCancelJob").classList.toggle("hidden", !running);
-  $("progressWrap").classList.toggle("hidden", !running);
-  if (!running) {
+  $("btnCancelJob").classList.toggle("hidden", !state.isRunning);
+  $("progressWrap").classList.toggle("hidden", !state.isRunning);
+  updateActiveJobBanner();
+  if (!state.isRunning) {
     state.activeJobId = null;
     if (state.activeEventSource) {
       state.activeEventSource.close();
@@ -1220,27 +1320,50 @@ async function handleParseInputs() {
 function showTableMessage(tbody, title, description = "", action = null) {
   const table = tbody.closest(".archive-table-wrap");
   const message = table.nextElementSibling;
-  table.classList.toggle("hidden", Boolean(title));
-  message.classList.toggle("hidden", !title);
+  const nextTitle = title ? String(title) : "";
+  const nextDescription = nextTitle && description ? String(description) : "";
+  const nextActionLabel = nextTitle && action?.label ? String(action.label) : "";
+  const nextKey = nextTitle ? JSON.stringify([nextTitle, nextDescription, nextActionLabel]) : "";
+
+  table.classList.toggle("hidden", Boolean(nextTitle));
+  message.classList.toggle("hidden", !nextTitle);
+
+  if (!nextTitle) {
+    if (message.dataset.emptyKey || message.childElementCount > 0) {
+      delete message.dataset.emptyKey;
+      message.replaceChildren();
+    }
+    return;
+  }
+
+  if (message.dataset.emptyKey === nextKey && message.childElementCount > 0) {
+    if (action) {
+      const existingBtn = message.querySelector("button");
+      if (existingBtn) existingBtn._actionRun = action.run;
+    }
+    return;
+  }
+
+  message.dataset.emptyKey = nextKey;
   message.replaceChildren();
-  if (!title) return;
 
   const heading = document.createElement("p");
   heading.className = "empty-title";
   heading.setAttribute("role", "status");
-  heading.textContent = title;
+  heading.textContent = nextTitle;
   message.append(heading);
-  if (description) {
+  if (nextDescription) {
     const detail = document.createElement("p");
-    detail.textContent = description;
+    detail.textContent = nextDescription;
     message.append(detail);
   }
-  if (action) {
+  if (nextActionLabel) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "mini-btn mini-btn-accent";
-    button.textContent = action.label;
-    button.addEventListener("click", action.run);
+    button.textContent = nextActionLabel;
+    button._actionRun = action.run;
+    button.addEventListener("click", () => button._actionRun?.());
     message.append(button);
   }
 }
@@ -1982,7 +2105,7 @@ async function handleSendDigestNow(hoursOverride = null) {
 function switchTab(which) {
   const activePanel = document.querySelector(".workspace-page:not(.hidden)");
   const changed = which !== state.activeTab;
-  const shouldMoveFocus = changed && activePanel.contains(document.activeElement);
+  const shouldMoveFocus = changed && Boolean(activePanel?.contains(document.activeElement));
   state.activeTab = which;
 
   for (const name of ["Log", "Subs", "Push", "Archive"]) {
@@ -2002,6 +2125,7 @@ function switchTab(which) {
     }
   }
 
+  updateActiveJobBanner();
   if (changed) window.scrollTo(0, 0);
   if (which === "subs") loadSubscriptionsTable();
   if (which === "push") loadPushConfigTable();
@@ -2275,7 +2399,12 @@ function bindEvents() {
     }
   });
 
-  // Cancel job
+  // Cancel job & jump to log from shared running banner
+  $("btnViewRunningLog")?.addEventListener("click", () => {
+    switchTab("log");
+    $("logConsole")?.focus?.({ preventScroll: true });
+    $("logHeading")?.scrollIntoView?.({ block: "start" });
+  });
   $("btnCancelJob").addEventListener("click", async () => {
     if (!state.activeJobId) return;
     await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
@@ -2495,13 +2624,31 @@ function bindEvents() {
 }
 
 // Init
-bindEvents();
-updateUrlCounter();
-refreshState(true);
-// Background silent state refresh every 30s so scheduled auto-sync updates show up live
-setInterval(() => {
-  if (!document.hidden && !state.activeJobId) {
-    refreshState(false);
-    if (state.activeTab === "subs") loadSubscriptionsTable();
-  }
-}, 30000);
+function initWorkbench() {
+  bindEvents();
+  updateUrlCounter();
+  refreshState(true);
+  // Background silent state refresh every 30s so scheduled auto-sync updates show up live
+  setInterval(() => {
+    if (!document.hidden && !state.activeJobId) {
+      refreshState(false);
+      if (state.activeTab === "subs") loadSubscriptionsTable();
+    }
+  }, 30000);
+}
+
+if (typeof document !== "undefined" && $("urlInput")) {
+  initWorkbench();
+}
+
+export {
+  loadSubscriptionsTable,
+  openDialog,
+  promoteToastContainer,
+  setRunningUi,
+  showTableMessage,
+  showToast,
+  state,
+  switchTab,
+  updateActiveJobBanner,
+};
