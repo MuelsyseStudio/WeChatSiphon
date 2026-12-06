@@ -1,14 +1,14 @@
 {
-  "name": "wechat-article-workbench",
+  "name": "wechatsiphon",
   "version": "2.4.0",
-  "description": "零依赖微信公众号文章采集、按名称搜号换算、多号定时订阅、群聊机器人日报推送与深度 Markdown 清洗工作台（Web UI + wxclean CLI + 本地 MCP）",
+  "description": "WeChatSiphon · 零依赖微信公众号文章虹吸采集、按名称搜号换算、多号定时订阅、群聊机器人日报推送与深度 Markdown 清洗工作台（Web UI + wxclean/wxsiphon CLI + 本地 MCP）",
   "license": "MIT",
   "type": "module",
   "private": false,
-  "homepage": "https://github.com/zianxu78-ux/wechat-article-workbench",
+  "homepage": "https://github.com/MuelsyseStudio/WeChatSiphon",
   "repository": {
     "type": "git",
-    "url": "https://github.com/zianxu78-ux/wechat-article-workbench.git"
+    "url": "https://github.com/MuelsyseStudio/WeChatSiphon.git"
   },
   "keywords": [
     "wechat",
@@ -20,6 +20,8 @@
     "obsidian"
   ],
   "bin": {
+    "wxsiphon": "./cli.mjs",
+    "wxsiphon-mcp": "./mcp-server.mjs",
     "wxclean": "./cli.mjs",
     "wxclean-mcp": "./mcp-server.mjs"
   },
