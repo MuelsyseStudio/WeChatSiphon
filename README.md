@@ -1,4 +1,4 @@
-# 微信公众号文章采集、多号订阅与深度清洗工作台
+# WeChatSiphon（微信公众号虹吸工作台 · 采集、多号追更与深度清洗）
 
 > 零外部 `npm` 依赖 · 纯 Node.js 22+ 原生实现 · **Web 工作台 + CLI + 本地 MCP（stdio / Streamable HTTP）** 三合一  
 > 将微信公众号文章转化为**无尾部脏字符、带规范 YAML Frontmatter、自动去重、支持多号定时追更**的高质量 Markdown，直接适配 Obsidian / Notion / 本地知识库与 AI RAG。
@@ -30,7 +30,7 @@
 
 ### 方式一：Windows 绿色便携版（推荐，零安装）
 
-1. 前往本仓库 [Releases 页面](https://github.com/zianxu78-ux/wechat-article-workbench/releases) 下载 `WeChatArticleWorkbench-v*-win64-portable.zip` 并**全部解压**；
+1. 前往本仓库 [Releases 页面](https://github.com/MuelsyseStudio/WeChatSiphon/releases) 下载 `WeChatSiphon-v*-win64-portable.zip` 并**全部解压**；
 2. 双击 **`启动前端工作台.bat`**，等待 1–2 秒自动打开浏览器工作台（`http://127.0.0.1:4546`）；
 3. 点击蓝色 **「登录微信读书」**，用微信扫工作台弹窗内的二维码完成登录，即可开始全量拉取或添加多号定时订阅。
 
@@ -41,8 +41,8 @@
 前置要求：**Node.js >= 22.0.0**（使用原生 `WebSocket` 与 `fetch`，无需 `npm install`），本机已安装 Microsoft Edge 或 Google Chrome。
 
 ```bash
-git clone https://github.com/zianxu78-ux/wechat-article-workbench.git
-cd wechat-article-workbench
+git clone https://github.com/MuelsyseStudio/WeChatSiphon.git
+cd WeChatSiphon
 
 # 启动 Web 可视化工作台 + 本地 MCP（自动打开浏览器）
 node web-server.mjs --port 4546 --open
@@ -52,9 +52,9 @@ node web-server.mjs --port 4546 --open
 
 ---
 
-## CLI 命令行工具（`wxclean`）
+## CLI 命令行工具（`wxclean` / `wxsiphon`）
 
-本仓库内置零依赖完整命令行工具 **`wxclean`**，支持全局安装、Windows 便携版直接调用或源码运行，并且所有命令均支持 `--json` 纯 JSON 输出（方便自动化脚本与 AI 管道调用）。
+本仓库内置零依赖完整命令行工具 **`wxclean`**（亦提供同等别名 **`wxsiphon`**），支持全局安装、Windows 便携版直接调用或源码运行，并且所有命令均支持 `--json` 纯 JSON 输出（方便自动化脚本与 AI 管道调用）。
 
 ### 安装与调用方式
 
@@ -134,7 +134,7 @@ wxclean digest --hours 24 --send         # 立即推送今日订阅日报至所�
   "mcpServers": {
     "wechatArticleCleaner": {
       "command": "node",
-      "args": ["/absolute/path/to/wechat-article-workbench/mcp-server.mjs"]
+      "args": ["/absolute/path/to/WeChatSiphon/mcp-server.mjs"]
     }
   }
 }
@@ -151,8 +151,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-portable-zip.ps1
 ```
 
 产物输出在 `dist/` 目录：
-- `WeChatArticleWorkbench-v*-win64-portable.zip`（含官方 `node.exe`，解压双击即用）
-- `WeChatArticleWorkbench-v*-source.zip`（纯源码轻量包）
+- `WeChatSiphon-v*-win64-portable.zip`（含官方 `node.exe`，解压双击即用）
+- `WeChatSiphon-v*-source.zip`（纯源码轻量包）
 
 ---
 

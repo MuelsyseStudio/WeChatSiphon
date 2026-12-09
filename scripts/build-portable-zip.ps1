@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
   Build clean, zero-leak release archives for friends & GitHub Releases:
-  1) dist/WeChatArticleWorkbench-v<ver>-win64-portable.zip (includes runtime/node.exe, double-click ready)
-  2) dist/WeChatArticleWorkbench-v<ver>-source.zip (tiny source-only package for Node 22+ / macOS / Linux)
+  1) dist/WeChatSiphon-v<ver>-win64-portable.zip (includes runtime/node.exe, double-click ready)
+  2) dist/WeChatSiphon-v<ver>-source.zip (tiny source-only package for Node 22+ / macOS / Linux)
 #>
 [CmdletBinding()]
 param(
@@ -17,8 +17,8 @@ $Version = $PkgJson.version
 
 $DistDir = Join-Path $ProjectRoot "dist"
 $StagingRoot = Join-Path $DistDir "staging"
-$SourceStage = Join-Path $StagingRoot "WeChatArticleWorkbench-source"
-$PortableStage = Join-Path $StagingRoot "WeChatArticleWorkbench"
+$SourceStage = Join-Path $StagingRoot "WeChatSiphon-source"
+$PortableStage = Join-Path $StagingRoot "WeChatSiphon"
 
 # Clean previous staging
 if (Test-Path -LiteralPath $StagingRoot) {
@@ -86,7 +86,7 @@ Copy-CleanTree -TargetDir $PortableStage
 
 # Add quick-start text file inside the Windows portable package
 $QuickStartTxt = @"
-微信公众号文章采集、多号订阅与清洗工作台 v$Version（Windows 绿色便携版）
+WeChatSiphon · 微信公众号虹吸采集、多号订阅与清洗工作台 v$Version（Windows 绿色便携版）
 ========================================================================
 
 【零安装 3 步上手】
@@ -154,8 +154,8 @@ foreach ($dirToCheck in @($SourceStage, $PortableStage)) {
 }
 
 # Build ZIP archives
-$PortableZip = Join-Path $DistDir "WeChatArticleWorkbench-v$Version-win64-portable.zip"
-$SourceZip = Join-Path $DistDir "WeChatArticleWorkbench-v$Version-source.zip"
+$PortableZip = Join-Path $DistDir "WeChatSiphon-v$Version-win64-portable.zip"
+$SourceZip = Join-Path $DistDir "WeChatSiphon-v$Version-source.zip"
 
 if (Test-Path -LiteralPath $PortableZip) { Remove-Item -LiteralPath $PortableZip -Force }
 if (Test-Path -LiteralPath $SourceZip) { Remove-Item -LiteralPath $SourceZip -Force }

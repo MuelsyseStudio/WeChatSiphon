@@ -298,7 +298,8 @@ function createDomSandbox({ fetchImpl, EventSourceClass } = {}) {
 }
 
 async function loadAppJsInVm(options = {}) {
-  const code = await fs.readFile(path.join(PROJECT_ROOT, "public", "app.js"), "utf8");
+  const rawCode = await fs.readFile(path.join(PROJECT_ROOT, "public", "app.js"), "utf8");
+  const code = rawCode.replace(/\r?\nexport\s*\{[\s\S]*?\};\s*$/, "\n");
   const ctx = createDomSandbox(options);
   const vmCtx = vm.createContext(ctx.sandbox);
   vm.runInContext(code, vmCtx, { filename: "public/app.js" });

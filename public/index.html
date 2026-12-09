@@ -43,6 +43,21 @@
     </aside>
 
     <main class="main-workspace" id="mainWorkspace" tabindex="-1">
+      <div class="card active-job-banner hidden" id="activeJobBanner" role="region" aria-label="当前运行任务">
+        <div class="active-job-meta">
+          <span class="dot dot-amber" aria-hidden="true"></span>
+          <span class="active-job-label">后台任务运行中</span>
+          <div class="progress-wrap hidden" id="progressWrap">
+            <div class="progress-bar" aria-hidden="true"><div class="progress-fill" id="progressFill"></div></div>
+            <span class="progress-text" role="status" id="progressText">0/0</span>
+          </div>
+        </div>
+        <div class="active-job-actions">
+          <button type="button" class="mini-btn mini-btn-ghost hidden" id="btnViewRunningLog">查看日志</button>
+          <button type="button" class="mini-btn mini-btn-danger hidden" id="btnCancelJob">停止任务</button>
+        </div>
+      </div>
+
       <section class="workspace-page" id="panelLog" aria-labelledby="captureHeading">
         <div class="page-heading capture-heading">
           <div>
@@ -266,11 +281,6 @@
           <div class="log-heading">
             <h2 id="logHeading">运行日志</h2>
             <div class="workspace-tools">
-              <div class="progress-wrap hidden" id="progressWrap">
-                <div class="progress-bar" aria-hidden="true"><div class="progress-fill" id="progressFill"></div></div>
-                <span class="progress-text" role="status" id="progressText">0/0</span>
-              </div>
-              <button type="button" class="mini-btn mini-btn-danger hidden" id="btnCancelJob">停止任务</button>
               <button type="button" class="mini-btn mini-btn-accent hidden" id="btnSyncParsedWeRead">直接下载本次目录</button>
               <button type="button" class="mini-btn hidden" id="btnFillParsedUrls">填入解析链接</button>
               <button type="button" class="mini-btn hidden" id="btnExportParsedCsv">导出解析清单CSV</button>
@@ -709,7 +719,7 @@
   </dialog>
 
   <!-- Toast Container -->
-  <div class="toast-container" id="toastContainer" role="status"></div>
+  <div class="toast-container" id="toastContainer" role="status" popover="manual"></div>
 
   <script type="module" src="./app.js"></script>
 </body>
