@@ -1,7 +1,4 @@
-/**
- * Frontend controller for WeChat Article Cleaner Workstation v2.2
- * WeRead Full History Channel (Edge CDP) + MP Admin Account Search Helper (searchbiz) + Public Link Direct Fetch
- */
+/** Interaction controller for the WeChat article workbench. */
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -15,9 +12,18 @@ const state = {
   wereadStatus: null,
   mpAdminStatus: null,
   qrModalMode: "weread", // "weread" | "mp_admin"
+  qrModalGen: 0,
+  qrActionAbortController: null,
   loginPollTimer: null,
+  loginPollGen: 0,
+  loginPollAbortController: null,
   activeJobId: null,
   activeEventSource: null,
+  jobRenderedCount: new Map(),
+  terminalHandledJobId: null,
+  jobReconnectTimer: null,
+  jobReconcileController: null,
+  jobWatchToken: 0,
   clipboardTimer: null,
   lastClipboardText: "",
   previewRawText: "",
@@ -158,6 +164,36 @@ function collectOptions() {
   };
 }
 
+function clearJobReconnectTimer() {
+  if (state.jobReconnectTimer) {
+    clearTimeout(state.jobReconnectTimer);
+    state.jobReconnectTimer = null;
+  }
+}
+
+function closeActiveEventSource() {
+  if (state.activeEventSource) {
+    try {
+      state.activeEventSource.close();
+    } catch {}
+    state.activeEventSource = null;
+  }
+}
+
+function cleanupJobConnection({ clearActiveJob = false } = {}) {
+  clearJobReconnectTimer();
+  if (state.jobReconcileController) {
+    try {
+      state.jobReconcileController.abort();
+    } catch {}
+    state.jobReconcileController = null;
+  }
+  closeActiveEventSource();
+  if (clearActiveJob) {
+    state.activeJobId = null;
+  }
+}
+
 function setRunningUi(running) {
   const disableIds = ["btnPrimaryLeft", "btnParseInputs", "btnBatchDownload", "btnCleanLocalDir", "btnSyncAllSubs"];
   for (const id of disableIds) {
@@ -167,11 +203,7 @@ function setRunningUi(running) {
   $("btnCancelJob").classList.toggle("hidden", !running);
   $("progressWrap").classList.toggle("hidden", !running);
   if (!running) {
-    state.activeJobId = null;
-    if (state.activeEventSource) {
-      state.activeEventSource.close();
-      state.activeEventSource = null;
-    }
+    cleanupJobConnection({ clearActiveJob: true });
   }
 }
 
@@ -191,14 +223,14 @@ function renderDailyQuota(q) {
   el.classList.remove("quota-warn", "quota-over");
   el.title = "单日微信读书正文拉取超过约 1500 篇极易触发 -2041 安全校验，建议控制在 1200~1500 篇以内";
   if (limit > 0) {
-    el.textContent = `今日拉取：${used} / ${limit} 篇（建议每日 ≤ 1200~1500 防 -2041 风控）`;
+    el.textContent = `今日拉取 ${used} / ${limit} 篇`;
     if (used >= limit) {
       el.classList.add("quota-over");
     } else if (used >= Math.floor(limit * 0.8)) {
       el.classList.add("quota-warn");
     }
   } else {
-    el.textContent = `今日拉取：${used} 篇（未设上限 · 建议每日 ≤ 1500 防 -2041 风控）`;
+    el.textContent = `今日拉取 ${used} 篇（未设上限）`;
     if (used >= 1200) el.classList.add("quota-warn");
   }
 }
@@ -206,6 +238,12 @@ function renderDailyQuota(q) {
 function renderSubscriptionSummary(sum) {
   state.subscriptionSummary = sum || null;
   if (!sum) return;
+  if ($("optSubAutoEnabled")) {
+    $("optSubAutoEnabled").checked = Boolean(sum.autoEnabled);
+  }
+  if ($("optSubInterval") && [15, 30, 60, 120, 360, 720, 1440].includes(Number(sum.intervalMinutes))) {
+    $("optSubInterval").value = String(sum.intervalMinutes);
+  }
   $("subCountTab").textContent = String(sum.total || 0);
   const dot = $("subStatusDot");
   const text = $("subStatusText");
@@ -221,15 +259,39 @@ function renderSubscriptionSummary(sum) {
   }
 
   const nextInfo = $("subNextRunInfo");
+  const cooldownMs = sum.cooldownUntil ? Date.parse(sum.cooldownUntil) : NaN;
+  const hasCooldown = Number.isFinite(cooldownMs) && cooldownMs > Date.now();
+  const nextRun = sum.nextRunAt || sum.nextGlobalCheckAt || "";
+
   if (nextInfo) {
     if (sum.running) {
       nextInfo.textContent = "正在后台检查订阅更新...";
-    } else if (sum.autoEnabled && sum.enabledCount > 0 && sum.nextRunAt) {
-      nextInfo.textContent = `下次自动检查：${formatShortTime(sum.nextRunAt)}`;
+    } else if (hasCooldown) {
+      nextInfo.textContent = `冷却保护至 ${formatShortTime(sum.cooldownUntil)}${
+        sum.cooldownReason ? `（${sum.cooldownReason}）` : ""
+      }`;
+    } else if (sum.autoEnabled && sum.enabledCount > 0 && nextRun) {
+      nextInfo.textContent = `下次自动检查：${formatShortTime(nextRun)}`;
     } else if (sum.enabledCount === 0) {
       nextInfo.textContent = "暂无已启用的订阅公众号";
     } else {
       nextInfo.textContent = "定时自动更新已关闭（可手动点击检查）";
+    }
+  }
+
+  const noticeEl = $("subNoticeBanner");
+  const noticeTextEl = $("subNoticeText");
+  if (noticeEl && noticeTextEl) {
+    const notice = String(sum.lastNotice || "").trim();
+    if (notice) {
+      noticeTextEl.textContent = notice;
+      noticeEl.classList.remove("hidden", "sub-notice-err", "sub-notice-warn");
+      const isErr = /-2041|安全校验|环境异常|暂停|失败|出错|verify/i.test(notice);
+      noticeEl.classList.add(isErr ? "sub-notice-err" : "sub-notice-warn");
+    } else {
+      noticeTextEl.textContent = "";
+      noticeEl.classList.add("hidden");
+      noticeEl.classList.remove("sub-notice-err", "sub-notice-warn");
     }
   }
 }
@@ -257,10 +319,12 @@ function renderMpAdminModalStatus() {
     text.textContent = "公众号后台：未检测";
     return;
   }
-  if (st.loggedIn) {
+  if (st.probeFailed || isLoginProbeStopped(st)) {
+    dot.className = "dot dot-amber";
+    text.textContent = getLoginBlockReason(st, "公众号后台：登录态校验失败");
+  } else if (st.loggedIn) {
     dot.className = "dot dot-pulse";
-    const who = st.accountName ? ` (${st.accountName})` : "";
-    text.textContent = `公众号后台：已登录${who} · 可直接按名称搜索换算 MP_WXS_...`;
+    text.textContent = "公众号后台：已登录，可以按名称搜索公众号";
   } else if (st.browserRunning) {
     dot.className = "dot dot-amber";
     text.textContent = st.expired ? "公众号后台：登录过期，请重新扫码" : "公众号后台：等待微信扫码确认...";
@@ -280,11 +344,12 @@ function renderAuthStatusBar() {
   const st = state.wereadStatus;
 
   if (wrDot) {
-    wrDot.className = st?.loggedIn
-      ? "channel-dot dot-on"
-      : st?.browserRunning
-      ? "channel-dot dot-wait"
-      : "channel-dot dot-idle";
+    wrDot.className =
+      st?.loggedIn && !st.probeFailed && !isLoginProbeStopped(st)
+        ? "channel-dot dot-on"
+        : st?.browserRunning
+        ? "channel-dot dot-wait"
+        : "channel-dot dot-idle";
   }
 
   renderMpAdminModalStatus();
@@ -295,24 +360,26 @@ function renderAuthStatusBar() {
     return;
   }
 
-  if (st.loggedIn) {
+  if (st.probeFailed || isLoginProbeStopped(st)) {
+    dot.className = "dot dot-amber";
+    text.textContent = "微信读书：登录态校验失败";
+    hint.textContent = getLoginBlockReason(st, "状态校验失败，请检查窗口后重试");
+  } else if (st.loggedIn) {
     dot.className = "dot dot-pulse";
-    const who = st.userName ? ` (${st.userName})` : st.vid ? ` (ID:${st.vid})` : "";
-    text.textContent = `微信读书：已登录${who}`;
-    hint.textContent = `已连接 ${st.browserName || "Edge"} 持久化会话，可直接全量解析与下载清洗`;
-    if (state.qrModalMode === "weread") stopLoginPolling();
+    text.textContent = "微信读书：已登录";
+    hint.textContent = `已连接 ${st.browserName || "Edge"}，可以获取公众号历史目录。`;
   } else if (st.browserRunning) {
     dot.className = "dot dot-amber";
     text.textContent = st.expired ? "微信读书：登录过期" : "微信读书：等待扫码";
     hint.textContent = st.expired
       ? "登录态已过期，请在弹出的 Edge 窗口中重新微信扫码"
-      : "请在弹出的 Edge 窗口中完成微信扫码，扫码后页面会自动识别登录状态";
+      : "请在弹出的 Edge 窗口中完成微信扫码。";
   } else {
     dot.className = "dot dot-off";
     text.textContent = st.profileExists ? "微信读书：待唤醒(已有档案)" : "微信读书：未登录";
     hint.textContent = st.profileExists
-      ? "本地已有登录档案，点击「登录微信读书」或直接「获取公众号目录」将自动唤醒独立 Edge"
-      : "点击「登录微信读书」拉起独立 Edge 窗口微信扫码一次，Cookie 自动持久化";
+      ? "已有本地登录档案，获取目录时会唤醒独立 Edge 窗口。"
+      : "使用微信扫码登录后，即可获取公众号历史目录。";
   }
 }
 
@@ -359,34 +426,34 @@ function applyChannelUi(channel) {
   const isWeRead = valid === "weread";
 
   $("btnChannelWeRead").classList.toggle("active", isWeRead);
-  $("btnChannelWeRead").setAttribute("aria-selected", String(isWeRead));
+  $("btnChannelWeRead").setAttribute("aria-pressed", String(isWeRead));
 
   $("btnChannelPublic").classList.toggle("active", !isWeRead);
-  $("btnChannelPublic").setAttribute("aria-selected", String(!isWeRead));
+  $("btnChannelPublic").setAttribute("aria-pressed", String(!isWeRead));
 
   $("wereadChannelMeta").classList.toggle("hidden", !isWeRead);
   $("pillDiscoverRelated").classList.toggle("hidden", isWeRead);
 
   if (isWeRead) {
-    $("inputSectionLabel").textContent = "公众号名 / ID / 链接（自动换算 MP_WXS_...）";
+    $("inputSectionLabel").textContent = "公众号名、ID 或链接";
     $("urlInput").placeholder =
-      "提示：输入公众号名称（或点右上角「搜公众号名」）、粘贴任意单篇文章/合集链接、或直接输入 MP_WXS_1234567890";
-    $("inputFooterTip").textContent = "支持公众号名/单篇链接自动换算 · 断点续传去重";
+      "每行输入一个公众号名、MP_WXS_ ID 或公众号文章链接";
+    $("inputFooterTip").textContent = "可拖入 TXT、CSV、JSON 等清单，一次导入多个公众号。";
     $("btnPrimaryLeft").className = "btn btn-weread";
     $("btnPrimaryLeftLabel").textContent = "登录微信读书";
     $("btnPrimaryLeftIcon").innerHTML =
       '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><polyline points="10 17 15 12 10 7"/><line x1="15" y1="12" x2="3" y2="12"/>';
-    $("btnParseInputsLabel").textContent = "1.获取公众号目录";
+    $("btnParseInputsLabel").textContent = "获取公众号目录";
   } else {
-    $("inputSectionLabel").textContent = "微信文章链接 / 合集 / 清单";
+    $("inputSectionLabel").textContent = "公开文章或合集链接";
     $("urlInput").placeholder =
-      "提示：可用换行输入多篇公开文章链接（mp.weixin.qq.com/s/...）、公开合集链接（appmsgalbum），或直接将 TXT / CSV / JSON 链接清单拖拽到此框内";
-    $("inputFooterTip").textContent = "支持拖拽导入文件 · 自动去重";
+      "每行粘贴一条 mp.weixin.qq.com 的公开文章或合集链接";
+    $("inputFooterTip").textContent = "可拖入 TXT、CSV、JSON 等链接清单。";
     $("btnPrimaryLeft").className = "btn btn-secondary";
     $("btnPrimaryLeftLabel").textContent = "文章下载";
     $("btnPrimaryLeftIcon").innerHTML =
       '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>';
-    $("btnParseInputsLabel").textContent = "1.解析合集/清单";
+    $("btnParseInputsLabel").textContent = "解析合集或清单";
   }
 
   renderAuthStatusBar();
@@ -396,66 +463,191 @@ function applyChannelUi(channel) {
 }
 
 function stopLoginPolling() {
+  state.loginPollGen = (state.loginPollGen || 0) + 1;
   if (state.loginPollTimer) {
-    clearInterval(state.loginPollTimer);
+    clearTimeout(state.loginPollTimer);
     state.loginPollTimer = null;
   }
+  if (state.loginPollAbortController) {
+    try {
+      state.loginPollAbortController.abort();
+    } catch {}
+    state.loginPollAbortController = null;
+  }
+}
+
+function openDialog(id) {
+  const dialog = $(id);
+  if (typeof dialog.showModal !== "function") {
+    dialog.classList.remove("hidden");
+  } else if (!dialog.open) {
+    dialog.showModal();
+  }
+}
+
+function abortQrActionFetch() {
+  if (state.qrActionAbortController) {
+    try {
+      state.qrActionAbortController.abort();
+    } catch {}
+    state.qrActionAbortController = null;
+  }
+}
+
+function closeWeReadLoginModal() {
+  state.qrModalGen = (state.qrModalGen || 0) + 1;
+  abortQrActionFetch();
+  stopLoginPolling();
+  const dialog = $("wereadLoginModal");
+  if (typeof dialog.close === "function") dialog.close();
+  else dialog.classList.add("hidden");
+}
+
+function getLoginBlockReason(st, defaultProbeMsg = "登录状态探测失败，请稍后重试") {
+  if (!st || typeof st !== "object") return defaultProbeMsg;
+  const detail = [st.errMsg, st.transientError, st.error].find((value) => typeof value === "string" && value.trim());
+  if (detail) return detail;
+  if (st.verifyRequired) return "触发安全校验，请先完成人工验证后再试";
+  if (st.rateLimited) return "请求过于频繁，已进入冷却保护，请稍后再试";
+  if (st.aborted) return "登录探测已中止";
+  return defaultProbeMsg;
+}
+
+function isLoginProbeStopped(st) {
+  return Boolean(st && (st.verifyRequired || st.rateLimited || st.aborted));
+}
+
+function isLoginConfirmed(st) {
+  return Boolean(st?.loggedIn && !st.probeFailed && !isLoginProbeStopped(st));
 }
 
 function startLoginPolling(mode = "weread") {
   stopLoginPolling();
   state.qrModalMode = mode;
+  const myGen = state.loginPollGen;
   let ticks = 0;
-  state.loginPollTimer = setInterval(async () => {
+
+  const scheduleNext = () => {
+    if (myGen !== state.loginPollGen || ticks >= 72) {
+      if (myGen === state.loginPollGen) {
+        stopLoginPolling();
+      }
+      return;
+    }
+    state.loginPollTimer = setTimeout(runPollTick, 2500);
+  };
+
+  const runPollTick = async () => {
+    state.loginPollTimer = null;
+    if (myGen !== state.loginPollGen) return;
     ticks++;
     if (ticks > 72) {
       stopLoginPolling();
       return;
     }
+    const ac = typeof AbortController === "function" ? new AbortController() : null;
+    state.loginPollAbortController = ac;
+    let pollTimeout = null;
+    if (ac) {
+      pollTimeout = setTimeout(() => {
+        try {
+          ac.abort();
+        } catch {}
+      }, 15000);
+    }
     try {
+      const endpoint = mode === "mp_admin" ? "/api/mp-admin/status?probe=1" : "/api/weread/status?probe=1";
+      const res = await fetch(endpoint, ac ? { signal: ac.signal } : undefined);
+      if (myGen !== state.loginPollGen || ac?.signal?.aborted) return;
+      const jsonPromise = res.json();
+      const st = ac
+        ? await Promise.race([
+            jsonPromise,
+            new Promise((_, reject) => {
+              if (ac.signal.aborted) reject(new Error("aborted"));
+              else ac.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+            }),
+          ])
+        : await jsonPromise;
+      if (myGen !== state.loginPollGen || ac?.signal?.aborted) return;
+
       if (mode === "mp_admin") {
-        const res = await fetch("/api/mp-admin/status?probe=1");
-        const st = await res.json();
         renderMpAdminStatus(st);
-        if (st.loggedIn) {
-          stopLoginPolling();
-          $("wereadLoginModal").classList.add("hidden");
-          const who = st.accountName ? `（${st.accountName}）` : "";
+        if (res.ok && isLoginConfirmed(st)) {
+          closeWeReadLoginModal();
           appendLog(
-            `✓ 个人公众号后台扫码登录成功${who}！现在可在「搜公众号名」中直接按名称换算 MP_WXS_...。`,
+            "✓ 公众号后台登录成功，可以按名称搜索公众号。",
             "ok"
           );
           showToast("公众号后台扫码成功，可以直接搜号了！");
-        } else if (st.scanTip) {
+          return;
+        }
+        if (isLoginProbeStopped(st) || st.probeFailed) {
+          stopLoginPolling();
+          const msg = getLoginBlockReason(st, "公众号后台状态探测受限，已停止轮询");
+          $("wereadQrImg").classList.add("hidden");
+          $("wereadQrLoading").classList.remove("hidden");
+          $("wereadQrLoading").textContent = msg;
+          $("wereadModalStatusText").textContent = msg;
+          appendLog(msg, st.aborted ? "warn" : "err");
+          showToast(msg);
+          return;
+        }
+        if (st.scanTip) {
           $("wereadModalStatusText").textContent = st.scanTip;
         }
       } else {
-        const res = await fetch("/api/weread/status?probe=1");
-        const st = await res.json();
         renderWeReadStatus(st);
-        if (st.loggedIn) {
-          stopLoginPolling();
-          $("wereadLoginModal").classList.add("hidden");
+        if (res.ok && isLoginConfirmed(st)) {
+          closeWeReadLoginModal();
           appendLog(
-            `✓ 微信读书扫码登录成功！当前账号：${st.userName || `vid:${st.vid}`}，现在可以点击「1.获取公众号目录」或「2.批量下载清洗」。`,
+            "✓ 微信读书登录成功，可以获取公众号目录或批量下载与清洗。",
             "ok"
           );
           showToast("微信读书扫码登录成功！");
+          return;
+        }
+        if (isLoginProbeStopped(st) || st.probeFailed) {
+          stopLoginPolling();
+          const msg = getLoginBlockReason(st, "微信读书状态探测受限，已停止轮询");
+          $("wereadQrImg").classList.add("hidden");
+          $("wereadQrLoading").classList.remove("hidden");
+          $("wereadQrLoading").textContent = msg;
+          $("wereadModalStatusText").textContent = msg;
+          appendLog(msg, st.aborted ? "warn" : "err");
+          showToast(msg);
+          return;
         }
       }
-    } catch {}
-  }, 2500);
+    } catch {
+      // Ignore aborted / transient poll failures; scheduleNext handles generation check
+    } finally {
+      if (pollTimeout) clearTimeout(pollTimeout);
+      if (state.loginPollAbortController === ac) {
+        state.loginPollAbortController = null;
+      }
+    }
+    scheduleNext();
+  };
+
+  scheduleNext();
 }
 
 function showQrModal(mode = "weread", dataUrl = "") {
+  if (state.qrModalMode !== mode) {
+    state.qrModalGen = (state.qrModalGen || 0) + 1;
+    abortQrActionFetch();
+    stopLoginPolling();
+  }
   state.qrModalMode = mode;
   const isMp = mode === "mp_admin";
   $("wereadLoginModalTitle").textContent = isMp ? "微信扫码登录个人公众号后台" : "微信扫码登录微信读书";
   $("wereadQrHint").textContent = isMp
-    ? "请用手机微信「扫一扫」扫描下方微信公众平台（mp.weixin.qq.com）官方二维码；扫码后在手机上选择你的个人公众号/订阅号并点击确认，工作台将在 3 秒内自动获取 token 并持久化会话。"
-    : "请直接用手机微信「扫一扫」扫描下方微信读书官方登录二维码；在手机上点击确认后，工作台将在 3 秒内自动完成登录并持久化保存 Cookie。";
-  $("wereadLoginModal").classList.remove("hidden");
+    ? "请用手机微信扫描微信公众平台官方二维码，选择公众号或订阅号并确认。工作台检测到登录后会关闭此窗口。"
+    : "请用手机微信扫描微信读书官方登录二维码并确认。工作台检测到登录后会关闭此窗口。";
+  openDialog("wereadLoginModal");
   if (dataUrl) {
+    $("wereadQrImg").alt = isMp ? "公众号后台登录二维码" : "微信读书登录二维码";
     $("wereadQrImg").src = dataUrl;
     $("wereadQrImg").classList.remove("hidden");
     $("wereadQrLoading").classList.add("hidden");
@@ -473,27 +665,50 @@ function showQrModal(mode = "weread", dataUrl = "") {
 }
 
 async function handleRefreshQrImage() {
-  const mode = state.qrModalMode || "weread";
+  const mode = state.qrModalMode;
   const isMp = mode === "mp_admin";
+  abortQrActionFetch();
+  const myGen = (state.qrModalGen = (state.qrModalGen || 0) + 1);
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  state.qrActionAbortController = ac;
   $("wereadQrImg").classList.add("hidden");
   $("wereadQrLoading").classList.remove("hidden");
   $("wereadQrLoading").textContent = isMp
     ? "正在刷新公众号后台实时二维码..."
     : "正在刷新微信读书实时二维码...";
   try {
-    const res = await fetch(isMp ? "/api/mp-admin/qr" : "/api/weread/qr");
+    const res = await fetch(
+      isMp ? "/api/mp-admin/qr" : "/api/weread/qr",
+      ac ? { signal: ac.signal } : undefined
+    );
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted) return;
     const data = await res.json();
-    if (data.loggedIn) {
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted) return;
+    if (!res.ok) {
+      const msg = data.error || `刷新失败 (HTTP ${res.status})`;
+      $("wereadQrLoading").textContent = msg;
+      showToast(msg);
+      return;
+    }
+    if (isLoginConfirmed(data)) {
       if (isMp) renderMpAdminStatus(data);
       else renderWeReadStatus(data);
-      $("wereadLoginModal").classList.add("hidden");
-      appendLog(
-        isMp
-          ? `✓ 个人公众号后台已登录${data.accountName ? `（${data.accountName}）` : ""}`
-          : `✓ 微信读书已登录（${data.userName || `vid:${data.vid}`}）`,
-        "ok"
-      );
+      closeWeReadLoginModal();
+      appendLog(isMp ? "✓ 公众号后台已登录" : "✓ 微信读书已登录", "ok");
       showToast(isMp ? "公众号后台已登录！" : "微信读书已登录！");
+      return;
+    }
+    if (data.verifyRequired || data.rateLimited || data.aborted || data.probeFailed) {
+      if (isLoginProbeStopped(data) || data.probeFailed) stopLoginPolling();
+      if (isMp) renderMpAdminStatus(data);
+      else renderWeReadStatus(data);
+      const msg = getLoginBlockReason(data);
+      $("wereadQrImg").classList.add("hidden");
+      $("wereadQrLoading").classList.remove("hidden");
+      $("wereadQrLoading").textContent = msg;
+      $("wereadModalStatusText").textContent = msg;
+      appendLog(msg, data.aborted ? "warn" : "err");
+      showToast(msg);
       return;
     }
     if (data.qrImageDataUrl) {
@@ -503,68 +718,110 @@ async function handleRefreshQrImage() {
       $("wereadQrLoading").textContent = "未能截取二维码，请直接在任务栏切换到 Edge 窗口扫码";
     }
   } catch (err) {
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted || err?.name === "AbortError") return;
     $("wereadQrLoading").textContent = `刷新失败：${err.message}`;
+  } finally {
+    if (state.qrActionAbortController === ac) {
+      state.qrActionAbortController = null;
+    }
   }
 }
 
 async function handleWeReadLogin() {
   switchTab("log");
   appendLog("正在拉起独立可见的 Edge 窗口打开 https://weread.qq.com/ 并加载微信扫码登录...", "info");
+  abortQrActionFetch();
+  stopLoginPolling();
   showQrModal("weread", "");
+  const myGen = (state.qrModalGen = (state.qrModalGen || 0) + 1);
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  state.qrActionAbortController = ac;
   try {
-    const res = await fetch("/api/weread/login", { method: "POST" });
+    const res = await fetch(
+      "/api/weread/login",
+      ac ? { method: "POST", signal: ac.signal } : { method: "POST" }
+    );
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted) return;
     const data = await res.json();
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted) return;
     if (!res.ok) {
-      $("wereadLoginModal").classList.add("hidden");
+      closeWeReadLoginModal();
       appendLog(`启动微信读书登录窗口失败：${data.error || "未知错误"}`, "err");
       showToast(data.error || "启动失败");
       return;
     }
     renderWeReadStatus(data);
-    if (data.loggedIn) {
-      $("wereadLoginModal").classList.add("hidden");
-      appendLog(`✓ 检测到微信读书已处于有效登录态（${data.userName || `vid:${data.vid}`}），Cookie 目录：${data.profileDir}`, "ok");
+    if (isLoginConfirmed(data)) {
+      closeWeReadLoginModal();
+      appendLog("✓ 微信读书登录态有效", "ok");
       showToast("微信读书已登录");
+    } else if (data.verifyRequired || data.rateLimited || data.aborted || data.probeFailed) {
+      stopLoginPolling();
+      const msg = getLoginBlockReason(data, "微信读书登录状态探测失败，请检查窗口后重试");
+      $("wereadQrImg").classList.add("hidden");
+      $("wereadQrLoading").classList.remove("hidden");
+      $("wereadQrLoading").textContent = msg;
+      $("wereadModalStatusText").textContent = msg;
+      appendLog(msg, data.aborted ? "warn" : "err");
+      showToast(msg);
     } else {
       if (data.qrImageDataUrl) {
         showQrModal("weread", data.qrImageDataUrl);
       } else {
         $("wereadQrLoading").textContent = "请在已弹出的 Edge 窗口中点击右上角「登录」并微信扫码（或点下方「刷新二维码」）";
       }
-      appendLog(
-        `已在 ${data.browserName || "Edge"} 中打开微信读书网页版并同步截取实时二维码，请直接扫码登录（扫码后 3 秒内自动感知并关闭弹窗）。`,
-        "warn"
-      );
+      appendLog(`已在 ${data.browserName || "Edge"} 中打开微信读书网页版，请扫码确认登录。`, "warn");
       showToast("请用手机微信扫描二维码登录");
       startLoginPolling("weread");
     }
   } catch (err) {
-    $("wereadLoginModal").classList.add("hidden");
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted || err?.name === "AbortError") return;
+    closeWeReadLoginModal();
     appendLog(`连接本地微信读书登录接口失败：${err.message}`, "err");
+  } finally {
+    if (state.qrActionAbortController === ac) {
+      state.qrActionAbortController = null;
+    }
   }
 }
 
 async function handleMpAdminLogin() {
   switchTab("log");
   appendLog("正在拉起独立可见的 Edge 窗口打开 https://mp.weixin.qq.com/ 并加载公众号后台微信扫码...", "info");
+  abortQrActionFetch();
+  stopLoginPolling();
   showQrModal("mp_admin", "");
+  const myGen = (state.qrModalGen = (state.qrModalGen || 0) + 1);
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  state.qrActionAbortController = ac;
   try {
-    const res = await fetch("/api/mp-admin/login", { method: "POST" });
+    const res = await fetch(
+      "/api/mp-admin/login",
+      ac ? { method: "POST", signal: ac.signal } : { method: "POST" }
+    );
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted) return;
     const data = await res.json();
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted) return;
     if (!res.ok) {
-      $("wereadLoginModal").classList.add("hidden");
+      closeWeReadLoginModal();
       appendLog(`启动公众号后台登录窗口失败：${data.error || "未知错误"}`, "err");
       showToast(data.error || "启动失败");
       return;
     }
     renderMpAdminStatus(data);
-    if (data.loggedIn) {
-      $("wereadLoginModal").classList.add("hidden");
-      appendLog(
-        `✓ 检测到个人公众号后台已处于有效登录态${data.accountName ? `（${data.accountName}）` : ""}，档案目录：${data.profileDir}`,
-        "ok"
-      );
+    if (isLoginConfirmed(data)) {
+      closeWeReadLoginModal();
+      appendLog("✓ 公众号后台登录态有效", "ok");
       showToast("公众号后台已登录");
+    } else if (data.verifyRequired || data.rateLimited || data.aborted || data.probeFailed) {
+      stopLoginPolling();
+      const msg = getLoginBlockReason(data, "公众号后台登录状态探测失败，请检查窗口后重试");
+      $("wereadQrImg").classList.add("hidden");
+      $("wereadQrLoading").classList.remove("hidden");
+      $("wereadQrLoading").textContent = msg;
+      $("wereadModalStatusText").textContent = msg;
+      appendLog(msg, data.aborted ? "warn" : "err");
+      showToast(msg);
     } else {
       if (data.qrImageDataUrl) {
         showQrModal("mp_admin", data.qrImageDataUrl);
@@ -579,20 +836,30 @@ async function handleMpAdminLogin() {
       startLoginPolling("mp_admin");
     }
   } catch (err) {
-    $("wereadLoginModal").classList.add("hidden");
+    if (myGen !== state.qrModalGen || ac?.signal?.aborted || err?.name === "AbortError") return;
+    closeWeReadLoginModal();
     appendLog(`连接本地公众号后台登录接口失败：${err.message}`, "err");
+  } finally {
+    if (state.qrActionAbortController === ac) {
+      state.qrActionAbortController = null;
+    }
   }
 }
 
 async function handleRefreshWeReadStatus(silent = false) {
   try {
-    const res = await fetch("/api/weread/status?probe=1");
+    const res = await fetch(silent ? "/api/weread/status?passive=1" : "/api/weread/status?probe=1");
     const st = await res.json();
+    if (!res.ok) throw new Error(getLoginBlockReason(st));
     renderWeReadStatus(st);
     if (!silent) {
-      if (st.loggedIn) {
-        appendLog(`1号微信读书登录态有效：${st.userName || `vid:${st.vid}`}`, "ok");
+      if (isLoginConfirmed(st)) {
+        appendLog("微信读书登录态有效", "ok");
         showToast("微信读书登录态有效");
+      } else if (isLoginProbeStopped(st) || st.probeFailed) {
+        const msg = getLoginBlockReason(st, "微信读书登录态探测失败，请检查网络或窗口状态后重试");
+        appendLog(msg, "err");
+        showToast(msg);
       } else if (st.browserRunning) {
         appendLog("微信读书窗口已打开但尚未完成扫码登录，请扫码后稍候。", "warn");
         showToast("等待扫码登录");
@@ -602,19 +869,28 @@ async function handleRefreshWeReadStatus(silent = false) {
       }
     }
   } catch (err) {
-    if (!silent) appendLog(`查询微信读书登录态失败：${err.message}`, "err");
+    if (!silent) {
+      const msg = `查询微信读书登录态失败：${err.message}`;
+      appendLog(msg, "err");
+      showToast(msg);
+    }
   }
 }
 
 async function handleRefreshMpAdminStatus(silent = false) {
   try {
-    const res = await fetch("/api/mp-admin/status?probe=1");
+    const res = await fetch(silent ? "/api/mp-admin/status" : "/api/mp-admin/status?probe=1");
     const st = await res.json();
+    if (!res.ok) throw new Error(getLoginBlockReason(st));
     renderMpAdminStatus(st);
     if (!silent) {
-      if (st.loggedIn) {
-        appendLog(`2号个人公众号后台登录态有效${st.accountName ? `（${st.accountName}）` : ""}`, "ok");
+      if (isLoginConfirmed(st)) {
+        appendLog("公众号后台登录态有效", "ok");
         showToast("公众号后台登录态有效");
+      } else if (isLoginProbeStopped(st) || st.probeFailed) {
+        const msg = getLoginBlockReason(st, "公众号后台登录态探测失败，请检查网络或窗口状态后重试");
+        appendLog(msg, "err");
+        showToast(msg);
       } else if (st.browserRunning) {
         appendLog("公众号后台窗口已打开但尚未完成扫码确认，请扫码并在手机选择个人公众号。", "warn");
         showToast("等待公众号后台扫码");
@@ -624,7 +900,11 @@ async function handleRefreshMpAdminStatus(silent = false) {
       }
     }
   } catch (err) {
-    if (!silent) appendLog(`查询公众号后台登录态失败：${err.message}`, "err");
+    if (!silent) {
+      const msg = `查询公众号后台登录态失败：${err.message}`;
+      appendLog(msg, "err");
+      showToast(msg);
+    }
   }
 }
 
@@ -639,13 +919,15 @@ async function refreshState(printBootLog = false) {
     state.localDirSuggestions = data.localDirSuggestions || [];
     state.savedWeReadAccounts = data.savedWeReadAccounts || [];
 
-    $("outputDirLabel").textContent = `归档目录：${data.outputDir}`;
+    $("outputDirLabel").textContent = (state.outputDir || "").split(/[\\/]+/).filter(Boolean).at(-1) || "归档目录";
     $("archivedCountTop").textContent = String(data.archivedCount || 0);
     $("archivedCountTab").textContent = String(data.archivedCount || 0);
     renderMcpStatus();
-    state.wereadStatus = data.wereadStatus || null;
-    state.mpAdminStatus = data.mpAdminStatus || null;
-    renderAuthStatusBar();
+    if (!$("wereadLoginModal").open) {
+      state.wereadStatus = data.wereadStatus || null;
+      state.mpAdminStatus = data.mpAdminStatus || null;
+      renderAuthStatusBar();
+    }
     renderSavedAccounts();
     renderSubscriptionSummary(data.subscriptionSummary);
     if (data.pushSummary && $("pushCountTab")) {
@@ -685,15 +967,19 @@ async function refreshState(printBootLog = false) {
     }
 
     if (printBootLog) {
-      appendLog("工作台已升级至 v2.4（微信读书全量 + 搜号换算 + wxclean CLI + 群聊机器人定时日报）：支持企业微信、飞书、钉钉、WxPusher（推个人微信）、自定义 Webhook 及个人微信群一键复制日报！", "ok");
-      appendLog("使用方式：① 切到「公众号订阅」批量添加要追更的博主；② 切到「群聊推送与日报」添加企微/飞书/钉钉/WxPusher 机器人并开启每日定时日报或新文实时推送。", "info");
+      appendLog("工作台已就绪。", "ok");
       if (state.mcpEnabled && state.mcpConfig) {
-        appendLog(
-          `MCP 服务已启动在 ${state.mcpUrl}（共 16 个工具，含按名称搜号、多号订阅与群聊机器人定时日报），Streamable HTTP 配置示例：`,
-          "ok",
-          JSON.stringify(state.mcpConfig.streamableHttp, null, 2)
-        );
+        appendLog("MCP 服务已启动，端点为 " + state.mcpUrl, "info");
       }
+    }
+
+    const runningJobId =
+      data.activeJobId ||
+      data.activeTask?.jobId ||
+      data.subscriptionSummary?.activeJobId ||
+      "";
+    if (runningJobId && !state.activeJobId && state.terminalHandledJobId !== runningJobId) {
+      watchJob(runningJobId);
     }
   } catch (err) {
     appendLog(`连接本地后端失败：${err.message}`, "err");
@@ -701,71 +987,28 @@ async function refreshState(printBootLog = false) {
 }
 
 function watchJob(jobId) {
+  const watchToken = ++state.jobWatchToken;
+  cleanupJobConnection();
+  if (state.terminalHandledJobId === jobId) {
+    state.terminalHandledJobId = null;
+  }
   state.activeJobId = jobId;
   setRunningUi(true);
   $("progressFill").style.width = "0%";
   $("progressText").textContent = "准备中...";
 
-  const es = new EventSource(`/api/jobs/${jobId}/events`);
-  state.activeEventSource = es;
+  const isWatchCurrent = () =>
+    state.jobWatchToken === watchToken &&
+    state.activeJobId === jobId &&
+    state.terminalHandledJobId !== jobId;
 
-  es.addEventListener("log", (e) => {
-    const payload = JSON.parse(e.data);
-    appendLog(payload.data?.message || "", payload.data?.level || "info");
-  });
+  let reconnectAttempts = 0;
+  let reconcileInFlight = false;
 
-  es.addEventListener("progress", (e) => {
-    const payload = JSON.parse(e.data);
-    const d = payload.data || {};
-    if (
-      d.phase === "album" ||
-      d.phase === "discover" ||
-      d.phase === "weread_resolve" ||
-      d.phase === "weread_list" ||
-      d.phase === "mp_admin" ||
-      d.phase === "sub" ||
-      d.phase === "sub_new"
-    ) {
-      appendLog(
-        d.message,
-        d.phase === "discover" || d.phase === "weread_resolve" || d.phase === "sub_new" ? "ok" : "info"
-      );
-      return;
-    }
-    if (d.phase === "weread_warn") {
-      appendLog(d.message, "warn");
-      return;
-    }
-    if (d.total > 0) {
-      const pct = Math.round((d.index / d.total) * 100);
-      $("progressFill").style.width = `${pct}%`;
-      $("progressText").textContent = `${d.index}/${d.total}`;
-    }
-    const label = d.title || d.url || "";
-    const readTag = typeof d.readNum === "number" && d.readNum > 0 ? ` [阅读 ${d.readNum} / 赞 ${d.likeNum ?? 0}]` : "";
-    if (d.status === "saved" || d.status === "updated") {
-      appendLog(
-        `[${d.index}/${d.total}] ✓ ${d.status === "saved" ? "新增归档" : "已更新"}：${d.date ? d.date + " " : ""}${label}${readTag}`,
-        "ok"
-      );
-    } else if (d.status === "skipped") {
-      const isEmptySkip = String(d.reason || "").startsWith("known_empty");
-      appendLog(
-        `[${d.index}/${d.total}] ↷ ${isEmptySkip ? "已知空文跳过" : "去重跳过"}：${label} (${d.reason || "duplicate"})`,
-        "skip"
-      );
-    } else if (d.status === "filtered_out") {
-      appendLog(`[${d.index}/${d.total}] ○ 条件过滤：${label} (${d.reason || "filter"})`, "skip");
-    } else if (d.status === "blocked") {
-      appendLog(`[${d.index}/${d.total}] ⛔ 触发限速/登录保护：${d.message || d.reason}`, "warn");
-    } else {
-      appendLog(`[${d.index}/${d.total}] ✕ 失败：${label} (${d.message || d.reason || "error"})`, "err");
-    }
-  });
-
-  es.addEventListener("done", async (e) => {
-    const payload = JSON.parse(e.data);
-    const s = payload.data || {};
+  async function handleJobDone(s = {}) {
+    if (!isWatchCurrent()) return;
+    state.terminalHandledJobId = jobId;
+    cleanupJobConnection();
 
     // Case 1: WeRead Catalog Inspect finished
     if (s.kind === "weread_inspect") {
@@ -807,7 +1050,7 @@ function watchJob(jobId) {
             )
             .join("\n") +
             (s.articles.length > 10
-              ? `\n... 其余 ${s.articles.length - 10} 篇（点击「直接下载本次目录」或「2.批量下载清洗」将复用此目录直接拉取正文，无需重复翻页）`
+              ? `\n... 其余 ${s.articles.length - 10} 篇（点击「直接下载本次目录」或「批量下载与清洗」将复用此目录直接拉取正文，无需重复翻页）`
               : "");
           appendLog("历史文章目录预览：", "info", preview);
         }
@@ -918,19 +1161,231 @@ function watchJob(jobId) {
       await loadArchiveTable();
     }
     showToast(`完成：新增 ${s.saved || 0} 篇，跳过 ${s.skipped || 0} 篇`);
-  });
+  }
 
-  es.addEventListener("error_event", (e) => {
-    const payload = JSON.parse(e.data);
-    appendLog(`任务执行出错：${payload.data?.message || "未知错误"}`, "err");
+  async function handleJobError(errData = {}) {
+    if (!isWatchCurrent()) return;
+    state.terminalHandledJobId = jobId;
+    cleanupJobConnection();
+    appendLog(`任务执行出错：${errData?.message || "未知错误"}`, "err");
+    showToast(errData?.message || "任务执行出错");
     setRunningUi(false);
-  });
+    await refreshState(false);
+    if (state.activeTab === "subs") await loadSubscriptionsTable();
+    if (state.activeTab === "archive") await loadArchiveTable();
+  }
 
-  es.onerror = () => {
-    if (state.activeJobId === jobId) {
-      setRunningUi(false);
+  function applyProgressData(d = {}) {
+    if (
+      d.phase === "album" ||
+      d.phase === "discover" ||
+      d.phase === "weread_resolve" ||
+      d.phase === "weread_list" ||
+      d.phase === "mp_admin" ||
+      d.phase === "sub" ||
+      d.phase === "sub_new"
+    ) {
+      appendLog(
+        d.message,
+        d.phase === "discover" || d.phase === "weread_resolve" || d.phase === "sub_new" ? "ok" : "info"
+      );
+      return;
     }
-  };
+    if (d.phase === "weread_warn") {
+      appendLog(d.message, "warn");
+      return;
+    }
+    if (d.total > 0) {
+      const pct = Math.round((d.index / d.total) * 100);
+      $("progressFill").style.width = `${pct}%`;
+      $("progressText").textContent = `${d.index}/${d.total}`;
+    }
+    const label = d.title || d.url || "";
+    const readTag = typeof d.readNum === "number" && d.readNum > 0 ? ` [阅读 ${d.readNum} / 赞 ${d.likeNum ?? 0}]` : "";
+    if (d.status === "saved" || d.status === "updated") {
+      appendLog(
+        `[${d.index}/${d.total}] ✓ ${d.status === "saved" ? "新增归档" : "已更新"}：${d.date ? d.date + " " : ""}${label}${readTag}`,
+        "ok"
+      );
+    } else if (d.status === "skipped") {
+      const isEmptySkip = String(d.reason || "").startsWith("known_empty");
+      appendLog(
+        `[${d.index}/${d.total}] ↷ ${isEmptySkip ? "已知空文跳过" : "去重跳过"}：${label} (${d.reason || "duplicate"})`,
+        "skip"
+      );
+    } else if (d.status === "filtered_out") {
+      appendLog(`[${d.index}/${d.total}] ○ 条件过滤：${label} (${d.reason || "filter"})`, "skip");
+    } else if (d.status === "blocked") {
+      appendLog(`[${d.index}/${d.total}] ⛔ 触发限速/登录保护：${d.message || d.reason}`, "warn");
+    } else {
+      appendLog(`[${d.index}/${d.total}] ✕ 失败：${label} (${d.message || d.reason || "error"})`, "err");
+    }
+  }
+
+  async function reconcileJobState() {
+    if (!isWatchCurrent() || reconcileInFlight || state.jobReconnectTimer) return;
+    reconcileInFlight = true;
+    let shouldScheduleRetry = false;
+    const ac = typeof AbortController === "function" ? new AbortController() : null;
+    if (state.jobReconcileController && state.jobReconcileController !== ac) {
+      try {
+        state.jobReconcileController.abort();
+      } catch {}
+    }
+    state.jobReconcileController = ac;
+    const snapshotTimeoutMs = Math.max(10, Number(state.jobSnapshotTimeoutMs) || 8000);
+    let timeoutTimer = null;
+    let onAbort = null;
+    const abortTimeoutPromise = new Promise((_, reject) => {
+      onAbort = () => reject(new Error("job_snapshot_aborted"));
+      if (ac?.signal) {
+        if (ac.signal.aborted) {
+          onAbort();
+          return;
+        }
+        ac.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      timeoutTimer = setTimeout(() => {
+        if (ac) {
+          try {
+            ac.abort(new Error("job_snapshot_timeout"));
+          } catch {}
+        }
+        reject(new Error("job_snapshot_timeout"));
+      }, snapshotTimeoutMs);
+    });
+    abortTimeoutPromise.catch(() => {});
+    try {
+      const res = await Promise.race([
+        fetch(`/api/jobs/${jobId}`, ac ? { signal: ac.signal } : undefined),
+        abortTimeoutPromise,
+      ]);
+      if (!isWatchCurrent()) return;
+      if (res.status === 404) {
+        state.terminalHandledJobId = jobId;
+        appendLog(`任务 ${jobId} 已不存在，停止追踪。`, "warn");
+        setRunningUi(false);
+        await refreshState(false);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const snap = await Promise.race([res.json(), abortTimeoutPromise]);
+      if (!isWatchCurrent()) return;
+
+      if (snap.status === "running") {
+        reconnectAttempts = 0;
+        if (snap.progress?.total > 0) {
+          const pct = Math.round((snap.progress.index / snap.progress.total) * 100);
+          $("progressFill").style.width = `${pct}%`;
+          $("progressText").textContent = `${snap.progress.index}/${snap.progress.total}`;
+        }
+        clearJobReconnectTimer();
+        state.jobReconnectTimer = setTimeout(() => {
+          state.jobReconnectTimer = null;
+          if (isWatchCurrent()) {
+            attachEventSource();
+          }
+        }, 1500);
+        return;
+      }
+      if (snap.status === "done") {
+        await handleJobDone(snap.result || {});
+        return;
+      }
+      if (snap.status === "error") {
+        await handleJobError({ message: snap.error || "未知错误" });
+        return;
+      }
+      setRunningUi(false);
+    } catch {
+      if (!isWatchCurrent()) return;
+      reconnectAttempts++;
+      if (reconnectAttempts <= 3) {
+        shouldScheduleRetry = true;
+      } else {
+        appendLog(`任务 ${jobId} 连接中断且无法恢复，请刷新页面查看状态。`, "warn");
+        setRunningUi(false);
+      }
+    } finally {
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (ac?.signal && onAbort) {
+        try {
+          ac.signal.removeEventListener("abort", onAbort);
+        } catch {}
+      }
+      if (state.jobReconcileController === ac) {
+        state.jobReconcileController = null;
+      }
+      reconcileInFlight = false;
+      if (shouldScheduleRetry && isWatchCurrent()) {
+        clearJobReconnectTimer();
+        state.jobReconnectTimer = setTimeout(() => {
+          state.jobReconnectTimer = null;
+          if (isWatchCurrent()) {
+            reconcileJobState();
+          }
+        }, 2500);
+      }
+    }
+  }
+
+  function attachEventSource() {
+    if (!isWatchCurrent()) return;
+    cleanupJobConnection();
+    const es = new EventSource(`/api/jobs/${jobId}/events`);
+    state.activeEventSource = es;
+    let streamEventSeq = 0;
+
+    const isActiveEs = () => state.activeEventSource === es && isWatchCurrent();
+
+    const shouldProcessStreamEvent = () => {
+      streamEventSeq += 1;
+      const seen = state.jobRenderedCount.get(jobId) || 0;
+      if (streamEventSeq <= seen) return false;
+      state.jobRenderedCount.set(jobId, streamEventSeq);
+      return true;
+    };
+
+    es.addEventListener("log", (e) => {
+      if (!isActiveEs()) return;
+      if (!shouldProcessStreamEvent()) return;
+      const payload = JSON.parse(e.data);
+      appendLog(payload.data?.message || "", payload.data?.level || "info");
+    });
+
+    es.addEventListener("progress", (e) => {
+      if (!isActiveEs()) return;
+      if (!shouldProcessStreamEvent()) return;
+      const payload = JSON.parse(e.data);
+      applyProgressData(payload.data || {});
+    });
+
+    es.addEventListener("done", async (e) => {
+      if (!isActiveEs()) return;
+      shouldProcessStreamEvent();
+      const payload = JSON.parse(e.data);
+      await handleJobDone(payload.data || {});
+    });
+
+    es.addEventListener("error_event", async (e) => {
+      if (!isActiveEs()) return;
+      shouldProcessStreamEvent();
+      const payload = JSON.parse(e.data);
+      await handleJobError(payload.data || {});
+    });
+
+    es.onerror = () => {
+      if (state.activeEventSource !== es) return;
+      closeActiveEventSource();
+      if (isWatchCurrent()) {
+        reconcileJobState();
+      }
+    };
+  }
+
+  attachEventSource();
 }
 
 async function startPublicFetchJob(endpoint) {
@@ -1026,10 +1481,9 @@ async function startWeReadSyncJob({ usePrefetched = false } = {}) {
 }
 
 function openMpSearchModal() {
-  $("mpSearchModal").classList.remove("hidden");
+  openDialog("mpSearchModal");
   renderMpAdminModalStatus();
   handleRefreshMpAdminStatus(true);
-  setTimeout(() => $("mpSearchQueryInput")?.focus(), 40);
 }
 
 function renderMpSearchResults(accounts = [], emptyMsg = "") {
@@ -1092,7 +1546,7 @@ function renderMpSearchResults(accounts = [], emptyMsg = "") {
       if (state.channel !== "weread") applyChannelUi("weread");
       $("urlInput").value = acc.bookId;
       updateUrlCounter();
-      $("mpSearchModal").classList.add("hidden");
+      $("mpSearchModal").close();
       appendLog(`已按名称换算并填入公众号：「${acc.nickname}」-> ${acc.bookId} (__biz=${acc.biz})`, "ok");
       showToast(`已填入 ${acc.nickname} (${acc.bookId})`);
       await refreshState(false);
@@ -1116,7 +1570,7 @@ function renderMpSearchResults(accounts = [], emptyMsg = "") {
       }).catch(() => {});
       const ok = await handleSubmitAddSubscriptions(acc.bookId, { category: "默认订阅" });
       if (ok) {
-        $("mpSearchModal").classList.add("hidden");
+        $("mpSearchModal").close();
         switchTab("subs");
       }
     });
@@ -1197,6 +1651,51 @@ async function handleParseInputs() {
   }
 }
 
+function renderTableEmptyRow(tbody, colspan, message) {
+  if (!tbody) return;
+  tbody.innerHTML = "";
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = colspan;
+  td.setAttribute("colspan", String(colspan));
+  td.className = "empty-cell";
+  td.textContent = String(message ?? "");
+  tr.appendChild(td);
+  tbody.appendChild(tr);
+}
+
+function showTableMessage(tbody, columns, title, description = "", action = null) {
+  const table = tbody.closest?.(".archive-table-wrap");
+  const message = table?.nextElementSibling;
+  if (!message?.classList.contains("empty-message")) {
+    if (title) renderTableEmptyRow(tbody, columns, [title, description].filter(Boolean).join("："));
+    return;
+  }
+  table.classList.toggle("hidden", Boolean(title));
+  message.classList.toggle("hidden", !title);
+  message.replaceChildren();
+  if (!title) return;
+
+  const heading = document.createElement("p");
+  heading.className = "empty-title";
+  heading.setAttribute("role", "status");
+  heading.textContent = title;
+  message.append(heading);
+  if (description) {
+    const detail = document.createElement("p");
+    detail.textContent = description;
+    message.append(detail);
+  }
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "mini-btn mini-btn-accent";
+    button.textContent = action.label;
+    button.addEventListener("click", action.run);
+    message.append(button);
+  }
+}
+
 async function loadArchiveTable() {
   const account = $("filterAccount").value;
   const keyword = $("filterKeyword").value.trim();
@@ -1205,16 +1704,26 @@ async function loadArchiveTable() {
   try {
     const res = await fetch(`/api/articles?${params.toString()}`);
     const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "无法读取文章列表");
     const items = data.items || [];
     if (items.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无匹配的已归档文章</td></tr>`;
+      if (account || keyword) {
+        showTableMessage(tbody, 6, "未找到匹配的文章", "试试其他关键词，或选择全部公众号。");
+      } else {
+        showTableMessage(tbody, 6, "还没有归档文章", "下载并清洗文章后，就可以在这里搜索和预览。", {
+          label: "前往公众号采集",
+          run: () => switchTab("log"),
+        });
+      }
       return;
     }
+    showTableMessage(tbody, 6, "");
     tbody.innerHTML = "";
     for (const a of items) {
       const tr = document.createElement("tr");
 
       const tdDate = document.createElement("td");
+      tdDate.className = "archive-date";
       tdDate.textContent = a.date || "—";
 
       const tdAcc = document.createElement("td");
@@ -1272,11 +1781,11 @@ async function loadArchiveTable() {
       }
       tdOps.appendChild(ops);
 
-      tr.append(tdDate, tdAcc, tdTitle, tdWords, tdStats, tdOps);
+      tr.append(tdTitle, tdAcc, tdDate, tdWords, tdStats, tdOps);
       tbody.appendChild(tr);
     }
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">加载失败：${err.message}</td></tr>`;
+    showTableMessage(tbody, 6, "加载文章列表失败", err?.message || "未知错误");
   }
 }
 
@@ -1297,7 +1806,7 @@ async function openArticlePreview(article) {
         : "";
     $("previewMeta").textContent = `${article.account} · ${article.published_at || article.date} · ${article.word_count} 字${statText} · ${article.relative_path}`;
     $("previewContent").textContent = state.previewRawText;
-    $("previewDrawer").classList.remove("hidden");
+    openDialog("previewDrawer");
   } catch (err) {
     showToast(`预览失败：${err.message}`);
   }
@@ -1317,6 +1826,12 @@ function renderStatusBadge(status, lastRunAdded) {
   } else if (status === "rate_limited") {
     span.className = "sub-status-pill sub-st-warn";
     span.textContent = "频控冷却中";
+  } else if (status === "cooldown") {
+    span.className = "sub-status-pill sub-st-cool";
+    span.textContent = "冷却跳过中";
+  } else if (status === "error") {
+    span.className = "sub-status-pill sub-st-err";
+    span.textContent = "检查出错";
   } else {
     span.className = "sub-status-pill sub-st-idle";
     span.textContent = "待首次检查";
@@ -1329,6 +1844,7 @@ async function loadSubscriptionsTable() {
   try {
     const res = await fetch("/api/subscriptions");
     const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "无法读取订阅");
     state.subscriptionsData = data;
 
     const sch = data.scheduler || {};
@@ -1342,14 +1858,20 @@ async function loadSubscriptionsTable() {
       total: accounts.length,
       enabledCount: accounts.filter((a) => a.enabled).length,
       autoEnabled: Boolean(sch.enabled),
+      verifyPaused: Boolean(sch.verifyPaused || data.schedulerState?.verifyPaused),
       intervalMinutes: sch.intervalMinutes || 60,
-      nextRunAt: data.schedulerState?.nextRunAt || "",
+      nextRunAt: data.schedulerState?.nextRunAt || sch.nextGlobalCheckAt || "",
+      nextGlobalCheckAt: sch.nextGlobalCheckAt || data.schedulerState?.nextRunAt || "",
+      cooldownUntil: sch.cooldownUntil || data.schedulerState?.cooldownUntil || "",
+      cooldownReason: sch.cooldownReason || data.schedulerState?.cooldownReason || "",
+      lastNotice: sch.lastNotice || data.schedulerState?.lastNotice || "",
       running: Boolean(data.schedulerState?.running),
     });
 
     if (accounts.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">暂无订阅公众号，点击右上角「+ 添加订阅（支持多号）」即可一键监控更新</td></tr>`;
+      showTableMessage(tbody, 6, "还没有订阅公众号", "可以一次添加多个公众号，开启定时更新后，新文章会自动归档。");
     } else {
+      showTableMessage(tbody, 6, "");
       tbody.innerHTML = "";
       for (const acc of accounts) {
         const tr = document.createElement("tr");
@@ -1363,14 +1885,21 @@ async function loadSubscriptionsTable() {
         cb.title = acc.enabled ? "已开启自动更新（点击暂停）" : "已暂停（点击恢复）";
         cb.addEventListener("change", async () => {
           try {
-            await fetch("/api/subscriptions/update", {
+            const res = await fetch("/api/subscriptions/update", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ bookId: acc.bookId, enabled: cb.checked }),
             });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              cb.checked = !cb.checked;
+              showToast(`更新状态失败：${d.error || `HTTP ${res.status}`}`);
+              return;
+            }
             showToast(`${acc.name} 已${cb.checked ? "开启" : "暂停"}自动订阅`);
             await loadSubscriptionsTable();
           } catch (err) {
+            cb.checked = !cb.checked;
             showToast(`更新状态失败：${err.message}`);
           }
         });
@@ -1426,6 +1955,13 @@ async function loadSubscriptionsTable() {
         timeEl.className = "sub-check-time";
         timeEl.textContent = formatShortTime(acc.lastCheckedAt);
         tdStatus.append(pill, timeEl);
+        if (acc.lastError) {
+          const errEl = document.createElement("span");
+          errEl.className = "sub-last-error";
+          errEl.textContent = acc.lastError;
+          errEl.title = acc.lastError;
+          tdStatus.appendChild(errEl);
+        }
 
         // 6. Ops
         const tdOps = document.createElement("td");
@@ -1456,15 +1992,24 @@ async function loadSubscriptionsTable() {
         btnDel.className = "link-btn link-btn-danger";
         btnDel.textContent = "退订";
         btnDel.addEventListener("click", async () => {
-          await fetch("/api/subscriptions/remove", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ bookId: acc.bookId }),
-          });
-          appendLog(`已退订公众号：${acc.name} (${acc.bookId})（已下载到本地的文章文件保留不删）`, "skip");
-          showToast(`已退订 ${acc.name}`);
-          await loadSubscriptionsTable();
-          await refreshState(false);
+          try {
+            const res = await fetch("/api/subscriptions/remove", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ bookId: acc.bookId }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              showToast(`退订失败：${d.error || `HTTP ${res.status}`}`);
+              return;
+            }
+            appendLog(`已退订公众号：${acc.name} (${acc.bookId})（已下载到本地的文章文件保留不删）`, "skip");
+            showToast(`已退订 ${acc.name}`);
+            await loadSubscriptionsTable();
+            await refreshState(false);
+          } catch (err) {
+            showToast(`退订失败：${err.message}`);
+          }
         });
         ops.appendChild(btnDel);
 
@@ -1492,10 +2037,10 @@ async function loadSubscriptionsTable() {
           : "配置已持久化：data/subscriptions.json";
       histBar.append(leftSpan, rightSpan);
     } else {
-      histBar.innerHTML = `<span>暂无历史检查记录，点击右上角「立即检查全部更新」或等待定时自动触发。</span><span>配置文件：data/subscriptions.json</span>`;
+      histBar.innerHTML = `<span>暂无历史检查记录，可以手动检查全部更新，或等待下次定时检查。</span><span>配置文件：data/subscriptions.json</span>`;
     }
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-cell">加载订阅列表失败：${err.message}</td></tr>`;
+    showTableMessage(tbody, 6, "加载订阅列表失败", err?.message || "未知错误");
   }
 }
 
@@ -1526,27 +2071,52 @@ async function startSubscriptionsSync(bookId = "") {
   }
 }
 
-async function handleSaveSubSchedulerConfig() {
-  const enabled = $("optSubAutoEnabled").checked;
+async function handleSaveSubSchedulerConfig(evt) {
+  const isToggleChange = evt?.target?.id === "optSubAutoEnabled";
+  const checkboxEnabled = $("optSubAutoEnabled").checked;
   const intervalMinutes = Number($("optSubInterval").value || 60);
+  const hasKnownServerState = Boolean(state.subscriptionSummary || state.subscriptionsData?.scheduler);
+  const serverAutoEnabled = Boolean(
+    state.subscriptionSummary?.autoEnabled ?? state.subscriptionsData?.scheduler?.enabled
+  );
+  const serverVerifyPaused = Boolean(
+    state.subscriptionSummary?.verifyPaused ?? state.subscriptionsData?.scheduler?.verifyPaused
+  );
+  const cooldownStr =
+    state.subscriptionSummary?.cooldownUntil || state.subscriptionsData?.scheduler?.cooldownUntil || "";
+  const cooldownMs = cooldownStr ? Date.parse(cooldownStr) : NaN;
+  const hasActiveCooldown = Number.isFinite(cooldownMs) && cooldownMs > Date.now();
+  const enabled = isToggleChange ? checkboxEnabled : hasKnownServerState ? serverAutoEnabled : checkboxEnabled;
+  const clearCooldown = Boolean(
+    isToggleChange && checkboxEnabled === true && (!serverAutoEnabled || serverVerifyPaused || hasActiveCooldown)
+  );
   try {
     const res = await fetch("/api/subscriptions/config", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled, intervalMinutes }),
+      body: JSON.stringify({ enabled, intervalMinutes, clearCooldown }),
     });
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || "保存设置失败");
       return;
     }
+    const actualEnabled = Boolean(data.scheduler?.enabled);
     appendLog(
-      enabled
+      actualEnabled
         ? `已开启多公众号定时自动更新（每 ${intervalMinutes} 分钟自动检查一次，下次检查：${formatShortTime(data.schedulerState?.nextRunAt)}）`
+        : serverVerifyPaused && !clearCooldown
+        ? `已保存自动检查间隔为 ${intervalMinutes} 分钟（安全校验熔断暂停中，需手动开启定时开关方可恢复）`
         : "已暂停定时自动更新（仍可随时手动点击「立即检查全部更新」）",
-      enabled ? "ok" : "warn"
+      actualEnabled ? "ok" : "warn"
     );
-    showToast(enabled ? `已设为每 ${intervalMinutes} 分钟自动更新` : "已暂停定时自动更新");
+    showToast(
+      actualEnabled
+        ? `已设为每 ${intervalMinutes} 分钟自动更新`
+        : serverVerifyPaused && !clearCooldown
+        ? `检查间隔已设为 ${intervalMinutes} 分钟（仍处于校验暂停）`
+        : "已暂停定时自动更新"
+    );
     await loadSubscriptionsTable();
   } catch (err) {
     showToast(`更新定时配置失败：${err.message}`);
@@ -1588,7 +2158,7 @@ async function handleSubmitAddSubscriptions(rawText, { category = "默认订阅"
 
 const PUSH_TYPE_GUIDES = {
   wecom:
-    "在企业微信内部群右上角「添加群机器人」复制 Webhook 地址（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...），零封号风险且自动按 4KB 分片防截断。",
+    "在企业微信内部群右上角「添加群机器人」复制 Webhook 地址（https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...）。",
   feishu:
     "在飞书群「设置 → 群机器人 → 添加自定义机器人」复制 Webhook（https://open.feishu.cn/open-apis/bot/v2/hook/...）；若开启了签名校验请填入 Secret。",
   dingtalk:
@@ -1634,8 +2204,7 @@ function openPushChannelModal(existing = null) {
   $("pushTopicIds").value = Array.isArray(existing?.topicIds) ? existing.topicIds.join(", ") : "";
   $("pushUids").value = Array.isArray(existing?.uids) ? existing.uids.join(", ") : "";
   syncPushModalFields();
-  $("pushChannelModal").classList.remove("hidden");
-  setTimeout(() => $("pushChannelName")?.focus(), 40);
+  openDialog("pushChannelModal");
 }
 
 function collectPushChannelModalPayload() {
@@ -1659,6 +2228,7 @@ async function loadPushConfigTable() {
   try {
     const res = await fetch("/api/push/config");
     const cfg = await res.json();
+    if (!res.ok) throw new Error(cfg.error || "无法读取推送设置");
     state.pushConfig = cfg;
 
     const s = cfg.settings || {};
@@ -1677,8 +2247,9 @@ async function loadPushConfigTable() {
     $("pushCountTab").textContent = String(channels.filter((c) => c.enabled).length);
 
     if (channels.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">尚未添加群聊/微信推送通道，点击右上角「+ 添加推送通道」（支持企微/飞书/钉钉/WxPusher），或直接点「预览 / 复制微信群文案」手动转发。</td></tr>`;
+      showTableMessage(tbody, 5, "还没有推送通道", "添加通道可自动发送日报，也可预览并复制微信群文案。");
     } else {
+      showTableMessage(tbody, 5, "");
       tbody.innerHTML = "";
       for (const ch of channels) {
         const tr = document.createElement("tr");
@@ -1689,13 +2260,24 @@ async function loadPushConfigTable() {
         cb.className = "sub-toggle-input";
         cb.checked = Boolean(ch.enabled);
         cb.addEventListener("change", async () => {
-          await fetch("/api/push/channels/toggle", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: ch.id, enabled: cb.checked }),
-          });
-          showToast(`${ch.name} 已${cb.checked ? "启用" : "停用"}`);
-          await loadPushConfigTable();
+          try {
+            const res = await fetch("/api/push/channels/toggle", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: ch.id, enabled: cb.checked }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              cb.checked = !cb.checked;
+              showToast(`切换通道失败：${d.error || `HTTP ${res.status}`}`);
+              return;
+            }
+            showToast(`${ch.name} 已${cb.checked ? "启用" : "停用"}`);
+            await loadPushConfigTable();
+          } catch (err) {
+            cb.checked = !cb.checked;
+            showToast(`切换通道失败：${err.message}`);
+          }
         });
         tdEn.appendChild(cb);
 
@@ -1783,13 +2365,22 @@ async function loadPushConfigTable() {
         btnDel.className = "link-btn link-btn-danger";
         btnDel.textContent = "删除";
         btnDel.addEventListener("click", async () => {
-          await fetch("/api/push/channels/remove", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: ch.id }),
-          });
-          showToast(`已删除通道 ${ch.name}`);
-          await loadPushConfigTable();
+          try {
+            const res = await fetch("/api/push/channels/remove", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: ch.id }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              showToast(`删除通道失败：${d.error || `HTTP ${res.status}`}`);
+              return;
+            }
+            showToast(`已删除通道 ${ch.name}`);
+            await loadPushConfigTable();
+          } catch (err) {
+            showToast(`删除通道失败：${err.message}`);
+          }
         });
 
         ops.append(btnTest, btnEdit, btnDel);
@@ -1816,7 +2407,7 @@ async function loadPushConfigTable() {
       histBar.innerHTML = `<span>支持企业微信群、飞书群、钉钉群、WxPusher（个人微信直推）与自定义 Webhook；密钥仅存本地。</span><span>配置文件：data/push-config.json</span>`;
     }
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-cell">加载推送配置失败：${err.message}</td></tr>`;
+    showTableMessage(tbody, 5, "加载推送配置失败", err?.message || "未知错误");
   }
 }
 
@@ -1852,13 +2443,15 @@ function renderDigestPreviewBody() {
   if (!d) return;
   const isWx = state.digestPreviewFormat === "wx";
   $("btnDigestFormatWx").classList.toggle("active", isWx);
+  $("btnDigestFormatWx").setAttribute("aria-pressed", String(isWx));
   $("btnDigestFormatMd").classList.toggle("active", !isWx);
+  $("btnDigestFormatMd").setAttribute("aria-pressed", String(!isWx));
   $("digestPreviewText").value = isWx ? d.wechatGroupText || "" : d.markdown || "";
   $("digestPreviewMeta").textContent = `${d.title} · 共收录 ${d.articleCount} 篇（涉及 ${d.accountCount} 个公众号 · 近 ${d.hours} 小时）`;
 }
 
 async function openDigestPreviewModal(hoursOverride = null) {
-  $("digestPreviewModal").classList.remove("hidden");
+  openDialog("digestPreviewModal");
   const hours = hoursOverride ?? Number($("optPushHours")?.value || 24);
   $("digestPreviewHours").value = String(hours);
   $("digestPreviewMeta").textContent = "正在汇总归档文章生成日报...";
@@ -1917,34 +2510,34 @@ async function handleSendDigestNow(hoursOverride = null) {
 }
 
 function switchTab(which) {
+  const activePanel = document.querySelector(".workspace-page:not(.hidden)");
+  const changed = which !== state.activeTab;
+  const shouldMoveFocus = changed && activePanel?.contains(document.activeElement);
   state.activeTab = which;
-  const isLog = which === "log";
-  const isSubs = which === "subs";
-  const isPush = which === "push";
-  const isArchive = which === "archive";
 
-  $("tabLog").classList.toggle("active", isLog);
-  $("tabLog").setAttribute("aria-selected", String(isLog));
-  $("tabSubs").classList.toggle("active", isSubs);
-  $("tabSubs").setAttribute("aria-selected", String(isSubs));
-  $("tabPush").classList.toggle("active", isPush);
-  $("tabPush").setAttribute("aria-selected", String(isPush));
-  $("tabArchive").classList.toggle("active", isArchive);
-  $("tabArchive").setAttribute("aria-selected", String(isArchive));
+  for (const name of ["Log", "Subs", "Push", "Archive"]) {
+    const selected = name.toLowerCase() === which;
+    const button = $("tab" + name);
+    const panel = $("panel" + name);
+    button.classList.toggle("active", selected);
+    panel.classList.toggle("hidden", !selected);
 
-  $("panelLog").classList.toggle("hidden", !isLog);
-  $("panelSubs").classList.toggle("hidden", !isSubs);
-  $("panelPush").classList.toggle("hidden", !isPush);
-  $("panelArchive").classList.toggle("hidden", !isArchive);
-  $("btnClearLog").classList.toggle("hidden", !isLog);
-
-  if (isSubs) {
-    loadSubscriptionsTable();
-  } else if (isPush) {
-    loadPushConfigTable();
-  } else if (isArchive) {
-    loadArchiveTable();
+    if (selected) {
+      button.setAttribute("aria-current", "page");
+      const heading = panel.querySelector?.("h1");
+      if (heading) {
+        document.title = heading.textContent + " · 微信文章工作台";
+        if (shouldMoveFocus) heading.focus({ preventScroll: true });
+      }
+    } else {
+      button.removeAttribute?.("aria-current");
+    }
   }
+
+  if (changed) window.scrollTo?.(0, 0);
+  if (which === "subs") loadSubscriptionsTable();
+  if (which === "push") loadPushConfigTable();
+  if (which === "archive") loadArchiveTable();
 }
 
 function applyDarkMode(enabled) {
@@ -2003,8 +2596,8 @@ function bindEvents() {
 
   // MP Account Name Search Modal controls
   $("btnSearchMpAccount").addEventListener("click", openMpSearchModal);
-  $("btnCloseMpSearchModal").addEventListener("click", () => $("mpSearchModal").classList.add("hidden"));
-  $("btnDoneMpSearchModal").addEventListener("click", () => $("mpSearchModal").classList.add("hidden"));
+  $("btnCloseMpSearchModal").addEventListener("click", () => $("mpSearchModal").close());
+  $("btnDoneMpSearchModal").addEventListener("click", () => $("mpSearchModal").close());
   $("btnMpModalLogin").addEventListener("click", handleMpAdminLogin);
   $("btnMpModalRefresh").addEventListener("click", () => handleRefreshMpAdminStatus(false));
   $("btnMpSearchGo").addEventListener("click", handleMpSearchSubmit);
@@ -2146,21 +2739,25 @@ function bindEvents() {
   });
 
   // WeRead QR modal controls
-  $("btnCloseWeReadModal").addEventListener("click", () => $("wereadLoginModal").classList.add("hidden"));
-  $("btnDoneWeReadModal").addEventListener("click", () => $("wereadLoginModal").classList.add("hidden"));
+  $("btnCloseWeReadModal").addEventListener("click", closeWeReadLoginModal);
+  $("btnDoneWeReadModal").addEventListener("click", closeWeReadLoginModal);
+  $("wereadLoginModal").addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeWeReadLoginModal();
+  });
   $("btnRefreshQrImg").addEventListener("click", handleRefreshQrImage);
 
   // Clean local directory modal
-  $("btnCleanLocalDir").addEventListener("click", () => $("cleanDirModal").classList.remove("hidden"));
-  $("btnCloseCleanModal").addEventListener("click", () => $("cleanDirModal").classList.add("hidden"));
-  $("btnCancelCleanModal").addEventListener("click", () => $("cleanDirModal").classList.add("hidden"));
+  $("btnCleanLocalDir").addEventListener("click", () => openDialog("cleanDirModal"));
+  $("btnCloseCleanModal").addEventListener("click", () => $("cleanDirModal").close());
+  $("btnCancelCleanModal").addEventListener("click", () => $("cleanDirModal").close());
   $("btnConfirmCleanDir").addEventListener("click", async () => {
     const inputDir = $("cleanDirPathInput").value.trim();
     if (!inputDir) {
       showToast("请填写待清洗的本地目录路径");
       return;
     }
-    $("cleanDirModal").classList.add("hidden");
+    $("cleanDirModal").close();
     switchTab("log");
     const opts = collectOptions();
     try {
@@ -2214,8 +2811,17 @@ function bindEvents() {
   // Cancel job
   $("btnCancelJob").addEventListener("click", async () => {
     if (!state.activeJobId) return;
-    await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
-    showToast("正在中止当前任务...");
+    try {
+      const res = await fetch(`/api/jobs/${state.activeJobId}/cancel`, { method: "POST" });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(`中止任务失败：${d.error || `HTTP ${res.status}`}`);
+        return;
+      }
+      showToast("正在中止当前任务...");
+    } catch (err) {
+      showToast(`中止任务失败：${err.message}`);
+    }
   });
 
   // Fill parsed URLs & Export parsed CSV
@@ -2272,7 +2878,7 @@ function bindEvents() {
     const raw = $("urlInput").value.trim();
     if (!raw) {
       $("addSubRawInput").value = "";
-      $("addSubModal").classList.remove("hidden");
+      openDialog("addSubModal");
       $("addSubRawInput").focus();
       return;
     }
@@ -2283,17 +2889,17 @@ function bindEvents() {
   // Subscriptions tab controls & Add Modal
   $("tabSubs").addEventListener("click", () => switchTab("subs"));
   $("pillSubStatus").addEventListener("click", () => switchTab("subs"));
-  $("optSubAutoEnabled").addEventListener("change", handleSaveSubSchedulerConfig);
-  $("optSubInterval").addEventListener("change", handleSaveSubSchedulerConfig);
+  $("optSubAutoEnabled").addEventListener("change", (evt) => handleSaveSubSchedulerConfig(evt));
+  $("optSubInterval").addEventListener("change", (evt) => handleSaveSubSchedulerConfig(evt));
   $("btnSyncAllSubs").addEventListener("click", () => startSubscriptionsSync(""));
 
   $("btnOpenAddSubModal").addEventListener("click", () => {
     $("addSubRawInput").value = "";
-    $("addSubModal").classList.remove("hidden");
+    openDialog("addSubModal");
     $("addSubRawInput").focus();
   });
-  $("btnCloseAddSubModal").addEventListener("click", () => $("addSubModal").classList.add("hidden"));
-  $("btnCancelAddSubModal").addEventListener("click", () => $("addSubModal").classList.add("hidden"));
+  $("btnCloseAddSubModal").addEventListener("click", () => $("addSubModal").close());
+  $("btnCancelAddSubModal").addEventListener("click", () => $("addSubModal").close());
   $("btnConfirmAddSub").addEventListener("click", async () => {
     const btn = $("btnConfirmAddSub");
     btn.disabled = true;
@@ -2303,7 +2909,7 @@ function bindEvents() {
         category: $("addSubCategoryInput").value.trim() || "默认订阅",
         since: $("addSubSinceInput").value || "",
       });
-      if (ok) $("addSubModal").classList.add("hidden");
+      if (ok) $("addSubModal").close();
     } finally {
       btn.disabled = false;
       btn.textContent = "确认加入订阅";
@@ -2323,8 +2929,8 @@ function bindEvents() {
   $("btnSendDigestNow").addEventListener("click", () => handleSendDigestNow());
 
   $("pushChannelType").addEventListener("change", syncPushModalFields);
-  $("btnClosePushModal").addEventListener("click", () => $("pushChannelModal").classList.add("hidden"));
-  $("btnCancelPushModal").addEventListener("click", () => $("pushChannelModal").classList.add("hidden"));
+  $("btnClosePushModal").addEventListener("click", () => $("pushChannelModal").close());
+  $("btnCancelPushModal").addEventListener("click", () => $("pushChannelModal").close());
   $("btnSavePushChannel").addEventListener("click", async () => {
     const payload = collectPushChannelModalPayload();
     try {
@@ -2335,7 +2941,7 @@ function bindEvents() {
       });
       const data = await res.json();
       if (!res.ok) return showToast(data.error || "保存失败");
-      $("pushChannelModal").classList.add("hidden");
+      $("pushChannelModal").close();
       appendLog(`✓ 已保存推送通道：${data.channel.name} (${data.channel.targetHint})`, "ok");
       showToast(`已保存推送通道 ${data.channel.name}`);
       await loadPushConfigTable();
@@ -2371,8 +2977,8 @@ function bindEvents() {
     }
   });
 
-  $("btnCloseDigestModal").addEventListener("click", () => $("digestPreviewModal").classList.add("hidden"));
-  $("btnDoneDigestModal").addEventListener("click", () => $("digestPreviewModal").classList.add("hidden"));
+  $("btnCloseDigestModal").addEventListener("click", () => $("digestPreviewModal").close());
+  $("btnDoneDigestModal").addEventListener("click", () => $("digestPreviewModal").close());
   $("btnDigestFormatWx").addEventListener("click", () => {
     state.digestPreviewFormat = "wx";
     renderDigestPreviewBody();
@@ -2415,9 +3021,9 @@ function bindEvents() {
   });
 
   // Preview drawer
-  $("btnClosePreview").addEventListener("click", () => $("previewDrawer").classList.add("hidden"));
+  $("btnClosePreview").addEventListener("click", () => $("previewDrawer").close());
   $("previewDrawer").addEventListener("click", (e) => {
-    if (e.target === $("previewDrawer")) $("previewDrawer").classList.add("hidden");
+    if (e.target === $("previewDrawer")) $("previewDrawer").close();
   });
   $("btnCopyPreview").addEventListener("click", async () => {
     if (!state.previewRawText) return;

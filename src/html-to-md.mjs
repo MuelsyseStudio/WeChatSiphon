@@ -795,44 +795,188 @@ export function extractWeReadBodyHtml(html) {
  * (e.g. WeRead returning "操作频繁，请稍后再试。" inside a normal 200 HTML shell).
  */
 export function detectWeReadSoftError(html, extractedBodyText = "") {
-  const plain = cleanTextInline(extractedBodyText || String(html || "").replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ""));
-  if (!plain) return { isError: false };
+  const rawHtml = String(html || "");
+  const plain = cleanTextInline(extractedBodyText || rawHtml.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ""));
 
-  // Only treat as error page when there is no full article body (short text or no #js_content)
-  const hasJsContent = /\bid\s*=\s*["']js_content["']/i.test(String(html || ""));
-  const isShort = plain.length <= 160;
+  // Extract #js_content body so legitimate articles mentioning keywords inside prose are preserved,
+  // while structural verification shells (outer DOM/script/link or verify-only #js_content) are still caught.
+  const hasJsContent = /\bid\s*=\s*["']js_content["']/i.test(rawHtml);
+  let jsContentHtml = hasJsContent ? extractBalancedElementById(rawHtml, "js_content") : "";
+  let outerHtml = rawHtml;
+  if (hasJsContent && jsContentHtml === null) {
+    const openMatch = /<([a-zA-Z0-9-]+)\b[^>]*\bid\s*=\s*["']js_content["'][^>]*>/i.exec(rawHtml);
+    if (openMatch) {
+      jsContentHtml = rawHtml.slice(openMatch.index + openMatch[0].length);
+      outerHtml = rawHtml.slice(0, openMatch.index);
+    }
+  } else if (jsContentHtml) {
+    const jsIdx = rawHtml.indexOf(jsContentHtml);
+    if (jsIdx >= 0) {
+      outerHtml = rawHtml.slice(0, jsIdx) + rawHtml.slice(jsIdx + jsContentHtml.length);
+    }
+  }
+  const jsPlain = jsContentHtml
+    ? cleanTextInline(jsContentHtml.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, ""))
+    : "";
+  const hasNonEmptyJsContent = hasJsContent && jsPlain.length > 0;
+  const outerHtmlWithoutHeadMeta = outerHtml
+    .replace(/<title\b[^>]*>[\s\S]*?<\/title>/gi, " ")
+    .replace(/<meta\b(?![^>]*\bhttp-equiv\s*=\s*["']?refresh\b)[^>]*>/gi, " ");
+  const outerPlain = cleanTextInline(
+    outerHtmlWithoutHeadMeta.replace(/<(script|style)[^>]*>[\s\S]*?<\/\1>/gi, "")
+  );
+
+  const hasOuterVerifyStructure =
+    /secitptpage\/verify|\bErrorNeedVerify\b|\bverify_required\b/i.test(outerHtmlWithoutHeadMeta) ||
+    /环境异常|完成验证后即可继续访问|去验证/.test(outerPlain);
+  const hasJsVerifyBoilerplate =
+    hasJsContent &&
+    jsPlain.length <= 160 &&
+    (/(?:href|action)\s*=\s*["'][^"']*secitptpage\/verify/i.test(jsContentHtml || "") ||
+      /<script\b[^>]*>[\s\S]*secitptpage\/verify[\s\S]*<\/script>/i.test(jsContentHtml || "") ||
+      /完成验证后即可继续访问/.test(jsPlain) ||
+      /^(?:当前)?(?:环境异常|安全验证|完成验证后即可继续访问|去验证)(?:[，,。！!\s]|$)/.test(jsPlain));
 
   if (
-    (isShort || !hasJsContent) &&
-    /操作频繁|操作过于频繁|请求过于频繁|访问过于频繁|系统繁忙，请稍后再试|请稍后再试。?$/.test(plain)
+    hasOuterVerifyStructure ||
+    hasJsVerifyBoilerplate ||
+    (!hasNonEmptyJsContent &&
+      (/环境异常|完成验证后即可继续访问|去验证/.test(plain) ||
+        /secitptpage\/verify|\bErrorNeedVerify\b|\bverify_required\b/i.test(rawHtml) ||
+        /\bErrorNeedVerify\b|\bverify_required\b/i.test(plain)))
+  ) {
+    return {
+      isError: true,
+      kind: "verify_required",
+      code: -2041,
+      message: "触发安全验证提示（环境异常），已安全保护停止",
+    };
+  }
+  if (!plain) return { isError: false, kind: null, message: "" };
+
+  const hasOuterRateShell = /操作频繁|操作过于频繁|请求过于频繁|访问过于频繁|系统繁忙，请稍后再试/.test(outerPlain);
+  const hasJsPureRatePhrase =
+    hasJsContent &&
+    /^(?:操作频繁|操作过于频繁|请求过于频繁|访问过于频繁|系统繁忙)(?:[，,。！!\s]*(?:请稍后再试)?[。！!]?)?$/.test(
+      jsPlain
+    );
+  if (
+    hasOuterRateShell ||
+    hasJsPureRatePhrase ||
+    (!hasNonEmptyJsContent &&
+      /操作频繁|操作过于频繁|请求过于频繁|访问过于频繁|系统繁忙，请稍后再试|请稍后再试。?$/.test(plain))
   ) {
     return {
       isError: true,
       kind: "rate_limit",
+      code: -2013,
       message: `微信读书返回频控提示（${plain.slice(0, 40)}）`,
     };
   }
   if (
-    (isShort || !hasJsContent) &&
-    /环境异常|完成验证后即可继续访问|去验证|secitptpage\/verify/.test(plain)
-  ) {
-    return {
-      isError: true,
-      kind: "rate_limit",
-      message: "触发安全验证提示（环境异常），已安全保护停止",
-    };
-  }
-  if (
-    (isShort || !hasJsContent) &&
+    !hasNonEmptyJsContent &&
     /该内容已被发布者删除|此内容因违规无法查看|内容已被删除|该公众号已被屏蔽/.test(plain)
   ) {
     return {
       isError: true,
       kind: "deleted",
+      code: -3,
       message: `该文章已被删除或无法查看（${plain.slice(0, 40)}）`,
     };
   }
-  return { isError: false };
+  return { isError: false, kind: null, message: "" };
+}
+
+/**
+ * Inspect a WeChat / WeRead / MP Admin JSON payload (or JSON string) across all
+ * nested error-code and error-message fields without short-circuiting on top-level 0.
+ */
+export function extractJsonErrorSignals(parsedOrText) {
+  let parsed = null;
+  if (parsedOrText && typeof parsedOrText === "object") {
+    parsed = parsedOrText;
+  } else {
+    const trimmed = String(parsedOrText || "").trim();
+    if (trimmed.startsWith("{")) {
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {}
+    }
+  }
+  const codes = [];
+  const msgs = [];
+  if (parsed && typeof parsed === "object") {
+    const rawCodes = [
+      parsed?.errCode,
+      parsed?.errcode,
+      parsed?.ret,
+      parsed?.base_resp?.ret,
+      parsed?.getalbum_resp?.base_resp?.ret,
+      parsed?.data?.errCode,
+      parsed?.data?.errcode,
+      parsed?.data?.ret,
+      parsed?.data?.base_resp?.ret,
+    ];
+    for (const rawCode of rawCodes) {
+      if (rawCode !== undefined && rawCode !== null && rawCode !== "" && Number.isFinite(Number(rawCode))) {
+        codes.push(Number(rawCode));
+      }
+    }
+    const rawMsgs = [
+      parsed?.errMsg,
+      parsed?.errmsg,
+      parsed?.msg,
+      parsed?.message,
+      parsed?.base_resp?.err_msg,
+      parsed?.base_resp?.errmsg,
+      parsed?.getalbum_resp?.base_resp?.err_msg,
+      parsed?.getalbum_resp?.base_resp?.errmsg,
+      parsed?.data?.errMsg,
+      parsed?.data?.errmsg,
+      parsed?.data?.msg,
+      parsed?.data?.message,
+      parsed?.data?.base_resp?.err_msg,
+      parsed?.data?.base_resp?.errmsg,
+    ];
+    for (const m of rawMsgs) {
+      if (typeof m === "string" && m.trim()) {
+        msgs.push(m.trim());
+      }
+    }
+  }
+  const softMsgs = msgs.map((m) => detectWeReadSoftError(m));
+  const verifySoftMsg = softMsgs.find((s) => s.kind === "verify_required") || null;
+  const rateSoftMsg = softMsgs.find((s) => s.kind === "rate_limit") || null;
+  const verifyTextMsg =
+    msgs.find((m) => /secitptpage\/verify|环境异常|完成验证后即可继续访问|去验证|ErrorNeedVerify|verify_required/i.test(m)) || "";
+  const rateTextMsg =
+    msgs.find((m) => /操作频繁|操作过于频繁|请求过于频繁|访问过于频繁|系统繁忙，请稍后再试|freq|rate_limit/i.test(m)) || "";
+  const primaryMsg = msgs.find((m) => !/^(ok|success)$/i.test(m)) || msgs[0] || "";
+  const rateCode = codes.find((c) => c === -2013 || c === 200013 || c === 429) ?? null;
+  const authCode = codes.find((c) => c === -2012 || c === -2010 || c === 200003 || c === 200040) ?? null;
+  const firstNonZeroCode = codes.find((c) => c !== 0) ?? null;
+  const hasVerify = codes.includes(-2041) || Boolean(verifySoftMsg) || Boolean(verifyTextMsg);
+  const hasRateLimit = rateCode !== null || Boolean(rateSoftMsg) || Boolean(rateTextMsg);
+  const hasAuthExpired = authCode !== null;
+  const primaryCode = codes.includes(-2041)
+    ? -2041
+    : rateCode ?? authCode ?? firstNonZeroCode ?? (codes.length > 0 ? codes[0] : null);
+  return {
+    codes,
+    msgs,
+    primaryMsg,
+    hasVerify,
+    hasRateLimit,
+    hasAuthExpired,
+    rateCode,
+    authCode,
+    firstNonZeroCode,
+    primaryCode,
+    verifyMessage: verifySoftMsg?.message || verifyTextMsg || primaryMsg || "",
+    rateMessage: rateSoftMsg?.message || rateTextMsg || primaryMsg || "",
+    authMessage: primaryMsg || "",
+    hasNonZeroCode: codes.some((c) => c !== 0),
+  };
 }
 
 /**
@@ -1041,4 +1185,10 @@ export function parseDirtyMarkdownFile(rawMd, { fileName = "", accountHint = "" 
     },
     body,
   };
+}
+
+export const WECHAT_VERIFY_URL_RE = /secitptpage\/verify/i;
+
+export function isWechatVerifyUrl(targetUrl) {
+  return Boolean(targetUrl && WECHAT_VERIFY_URL_RE.test(String(targetUrl)));
 }

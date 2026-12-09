@@ -4,6 +4,87 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { ERROR_KINDS, atomicWriteJson, runWithFileLock } from "./weread-cdp.mjs";
+
+function makeDedupAbortError() {
+  return Object.assign(new Error("用户手动中止任务"), {
+    code: ERROR_KINDS.ABORTED,
+    errorKind: ERROR_KINDS.ABORTED,
+  });
+}
+
+async function atomicWriteText(filePath, content) {
+  return await runWithFileLock(filePath, async () => {
+    const resolved = path.resolve(String(filePath));
+    const dir = path.dirname(resolved);
+    const base = path.basename(resolved);
+    await fs.mkdir(dir, { recursive: true });
+    const rand = Math.random().toString(36).slice(2, 10);
+    const tmpPath = path.join(dir, `.${base}.tmp.${process.pid}.${Date.now()}.${rand}`);
+    try {
+      await fs.writeFile(tmpPath, String(content ?? ""), "utf8");
+      let lastErr = null;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          await fs.rename(tmpPath, resolved);
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (attempt < 4 && (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES")) {
+            await new Promise((r) => setTimeout(r, 35 * attempt));
+            continue;
+          }
+          throw err;
+        }
+      }
+      if (lastErr) throw lastErr;
+    } finally {
+      await fs.unlink(tmpPath).catch(() => {});
+    }
+  });
+}
+
+function findMatchingArticleIndex(articles, entry) {
+  if (!Array.isArray(articles) || !entry) return -1;
+  for (let i = 0; i < articles.length; i++) {
+    const item = articles[i];
+    if (entry.review_id && item.review_id && item.review_id === entry.review_id) return i;
+    if (entry.article_key && item.article_key && item.article_key === entry.article_key) return i;
+    if (entry.source_url && item.source_url && item.source_url === entry.source_url) return i;
+    if (entry.relative_path && item.relative_path && item.relative_path === entry.relative_path) return i;
+    if (entry.title_key && item.title_key && item.title_key === entry.title_key) {
+      const hasDiffReviewId = Boolean(entry.review_id && item.review_id && entry.review_id !== item.review_id);
+      const hasDiffArticleKey = Boolean(entry.article_key && item.article_key && entry.article_key !== item.article_key);
+      const hasDiffUrl = Boolean(entry.source_url && item.source_url && entry.source_url !== item.source_url);
+      const entryTs = String(entry.published_at || "").trim();
+      const itemTs = String(item.published_at || "").trim();
+      const hasDiffTimestamp = entryTs.length > 10 && itemTs.length > 10 && entryTs !== itemTs;
+      if (!hasDiffReviewId && !hasDiffArticleKey && !hasDiffUrl && !hasDiffTimestamp) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingEmptyIndex(list, entry) {
+  if (!Array.isArray(list) || !entry) return -1;
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (entry.review_id && item.review_id && item.review_id === entry.review_id) return i;
+    if (entry.article_key && item.article_key && item.article_key === entry.article_key) return i;
+    if (entry.source_url && item.source_url && item.source_url === entry.source_url) return i;
+    if (entry.title_key && item.title_key && item.title_key === entry.title_key) {
+      const hasDiffReviewId = Boolean(entry.review_id && item.review_id && entry.review_id !== item.review_id);
+      const hasDiffArticleKey = Boolean(entry.article_key && item.article_key && entry.article_key !== item.article_key);
+      const hasDiffUrl = Boolean(entry.source_url && item.source_url && entry.source_url !== item.source_url);
+      const entryTs = String(entry.published_at || "").trim();
+      const itemTs = String(item.published_at || "").trim();
+      const hasDiffTimestamp = entryTs.length > 10 && itemTs.length > 10 && entryTs !== itemTs;
+      if (!hasDiffReviewId && !hasDiffArticleKey && !hasDiffUrl && !hasDiffTimestamp) return i;
+    }
+  }
+  return -1;
+}
 
 export function sha256(text) {
   return crypto.createHash("sha256").update(String(text || ""), "utf8").digest("hex");
@@ -169,23 +250,84 @@ export class ArticleIndexStore {
       articles: [],
       skipped_empty: [],
     };
+    this._pendingArticleUpserts = [];
+    this._pendingMetadataPatches = [];
+    this._pendingEmptyUpserts = [];
+    this._pendingEmptyRemovals = [];
+    this._loadedArticleRefs = new WeakSet();
+    this._loadedEmptyRefs = new WeakSet();
   }
 
-  async load() {
+  _resetTracking() {
+    this._pendingArticleUpserts = [];
+    this._pendingMetadataPatches = [];
+    this._pendingEmptyUpserts = [];
+    this._pendingEmptyRemovals = [];
+    this._loadedArticleRefs = new WeakSet();
+    this._loadedEmptyRefs = new WeakSet();
+    for (const a of this.data.articles || []) {
+      if (a && typeof a === "object") this._loadedArticleRefs.add(a);
+    }
+    for (const e of this.data.skipped_empty || []) {
+      if (e && typeof e === "object") this._loadedEmptyRefs.add(e);
+    }
+  }
+
+  hasPendingChanges() {
+    return (
+      this._pendingArticleUpserts.length > 0 ||
+      this._pendingMetadataPatches.length > 0 ||
+      this._pendingEmptyUpserts.length > 0 ||
+      this._pendingEmptyRemovals.length > 0
+    );
+  }
+
+  async load({ signal = null } = {}) {
+    if (signal?.aborted) {
+      throw makeDedupAbortError();
+    }
     await fs.mkdir(this.outputDir, { recursive: true });
-    try {
-      const raw = await fs.readFile(this.indexJsonPath, "utf8");
-      const parsed = JSON.parse(raw);
-      if (parsed && Array.isArray(parsed.articles)) {
-        this.data = {
-          version: parsed.version || "2.1",
-          updated_at: parsed.updated_at || "",
-          articles: parsed.articles,
-          skipped_empty: Array.isArray(parsed.skipped_empty) ? parsed.skipped_empty : [],
-        };
-      }
-    } catch {
-      this.data = { version: "2.1", updated_at: "", articles: [], skipped_empty: [] };
+    await runWithFileLock(
+      this.indexJsonPath,
+      async () => {
+        if (signal?.aborted) {
+          throw makeDedupAbortError();
+        }
+        try {
+          const readOpts = signal ? { encoding: "utf8", signal } : "utf8";
+          const raw = await fs.readFile(this.indexJsonPath, readOpts);
+          if (signal?.aborted) {
+            throw makeDedupAbortError();
+          }
+          const parsed = JSON.parse(raw);
+          if (parsed && Array.isArray(parsed.articles)) {
+            this.data = {
+              version: parsed.version || "2.1",
+              updated_at: parsed.updated_at || "",
+              articles: parsed.articles,
+              skipped_empty: Array.isArray(parsed.skipped_empty) ? parsed.skipped_empty : [],
+            };
+          } else {
+            this.data = { version: "2.1", updated_at: "", articles: [], skipped_empty: [] };
+          }
+        } catch (err) {
+          if (
+            signal?.aborted ||
+            err?.name === "AbortError" ||
+            err?.code === "ABORT_ERR" ||
+            err?.code === ERROR_KINDS.ABORTED ||
+            err?.errorKind === ERROR_KINDS.ABORTED
+          ) {
+            throw err?.code === ERROR_KINDS.ABORTED ? err : makeDedupAbortError();
+          }
+          this.data = { version: "2.1", updated_at: "", articles: [], skipped_empty: [] };
+        }
+        this._resetTracking();
+      },
+      { signal }
+    );
+    if (signal?.aborted) {
+      throw makeDedupAbortError();
     }
     return this.data;
   }
@@ -295,6 +437,9 @@ export class ArticleIndexStore {
       if (reason) existing.entry.reason = reason;
       if (message) existing.entry.message = message;
       existing.entry.recorded_at = now;
+      const pIdx = findMatchingEmptyIndex(this._pendingEmptyUpserts, existing.entry);
+      if (pIdx >= 0) this._pendingEmptyUpserts[pIdx] = existing.entry;
+      else this._pendingEmptyUpserts.push(existing.entry);
       return existing.entry;
     }
     const entry = {
@@ -311,10 +456,12 @@ export class ArticleIndexStore {
       recorded_at: now,
     };
     this.data.skipped_empty.push(entry);
+    this._pendingEmptyUpserts.push(entry);
     return entry;
   }
 
   removeKnownEmpty(meta = {}) {
+    this._pendingEmptyRemovals.push({ ...meta });
     if (!Array.isArray(this.data.skipped_empty) || this.data.skipped_empty.length === 0) return;
     const titleKey = meta.date && meta.title ? normalizeTitleKey(meta.account, meta.date, meta.title) : "";
     this.data.skipped_empty = this.data.skipped_empty.filter((item) => {
@@ -329,7 +476,7 @@ export class ArticleIndexStore {
   /**
    * Enrich an existing archived entry with non-destructive WeRead metadata (review_id, read_num, like_num)
    */
-  enrichExistingMetadata(existing, meta) {
+  enrichExistingMetadata(existing, meta, { _track = true } = {}) {
     if (!existing || !meta) return false;
     let changed = false;
     if (meta.reviewId && !existing.review_id) {
@@ -351,6 +498,19 @@ export class ArticleIndexStore {
     if (meta.summary && !existing.summary) {
       existing.summary = meta.summary;
       changed = true;
+    }
+    if (changed && _track) {
+      this._pendingMetadataPatches.push({
+        key: {
+          review_id: existing.review_id || "",
+          article_key: existing.article_key || "",
+          source_url: existing.source_url || "",
+          relative_path: existing.relative_path || "",
+          title_key: existing.title_key || "",
+          published_at: existing.published_at || "",
+        },
+        meta: { ...meta },
+      });
     }
     return changed;
   }
@@ -387,71 +547,108 @@ export class ArticleIndexStore {
     const datePrefix = meta.date || "0000-00-00";
     const cleanTitle = sanitizeFilename(meta.title || "未命名文章", 75);
     const baseName = includeDatePrefix ? `${datePrefix}_${cleanTitle}` : cleanTitle;
-    let fileName = `${baseName}.md`;
-    let fullPath = path.join(accountDir, fileName);
+    const writeMd = Boolean(saveMd || (!saveHtml && !saveJson));
+    const enabledExts = [];
+    if (writeMd) enabledExts.push(".md");
+    if (saveHtml) enabledExts.push(".html");
+    if (saveJson) enabledExts.push(".json");
+    const primaryExt = enabledExts[0] || ".md";
 
-    if (dup.duplicate && force && dup.existing?.relative_path) {
-      fullPath = path.join(this.outputDir, dup.existing.relative_path);
-      fileName = path.basename(fullPath);
-      await fs.mkdir(path.dirname(fullPath), { recursive: true });
-    } else {
-      const hhmm = String(meta.publishedAt || "").match(/\b(\d{2}):(\d{2})\b/);
-      let triedTimeSuffix = false;
-      let suffix = 2;
-      while (true) {
-        try {
-          await fs.access(fullPath);
-          const rel = path.relative(this.outputDir, fullPath).replace(/\\/g, "/");
-          const owner = this.data.articles.find((a) => a.relative_path === rel);
-          const isSameId =
-            owner &&
-            ((meta.reviewId && owner.review_id === meta.reviewId) ||
-              (meta.articleKey && owner.article_key === meta.articleKey));
-          if (owner && isSameId) break;
-          if (!triedTimeSuffix && hhmm) {
-            triedTimeSuffix = true;
-            fileName = `${baseName}_${hhmm[1]}${hhmm[2]}.md`;
-          } else {
-            fileName = `${baseName}_${suffix++}.md`;
-          }
-          fullPath = path.join(accountDir, fileName);
-        } catch {
-          break;
-        }
-      }
-    }
+    let stemName = baseName;
+    let stemPath = path.join(accountDir, stemName);
+    let fullPath = `${stemPath}${primaryExt}`;
+    let fileName = path.basename(fullPath);
 
     const fetchedAt = formatLocalIsoNow();
-    const stemPath = fullPath.replace(/\.md$/i, "");
     const extraOutputs = [];
 
-    if (saveMd || (!saveHtml && !saveJson)) {
-      const mdDoc = buildCleanMarkdownDocument({
-        meta,
-        body,
-        contentHash,
-        fetchedAt,
-        extraTags,
-        includeYaml,
-      });
-      await fs.writeFile(fullPath, mdDoc, "utf8");
-    }
+    await runWithFileLock(path.join(this.outputDir, ".article-write.lock"), async () => {
+      const isForceExisting = Boolean(dup.duplicate && force && dup.existing?.relative_path);
+      let targetDir = accountDir;
+      let baseStem = baseName;
+      if (isForceExisting) {
+        const existingFullPath = path.join(this.outputDir, dup.existing.relative_path);
+        targetDir = path.dirname(existingFullPath);
+        baseStem = path.basename(existingFullPath).replace(/\.(md|html|json)$/i, "");
+        await fs.mkdir(targetDir, { recursive: true });
+      }
+      stemName = baseStem;
+      stemPath = path.join(targetDir, stemName);
+      const hhmm = String(meta.publishedAt || "").match(/\b(\d{2}):(\d{2})\b/);
+      let triedTimeSuffix = Boolean(hhmm && baseStem.endsWith(`_${hhmm[1]}${hhmm[2]}`));
+      let suffix = 2;
+      while (true) {
+        let collision = false;
+        for (const ext of enabledExts) {
+          const candidatePath = `${stemPath}${ext}`;
+          let exists = false;
+          try {
+            await fs.access(candidatePath);
+            exists = true;
+          } catch {}
+          const rel = path.relative(this.outputDir, candidatePath).replace(/\\/g, "/");
+          const owner = this.data.articles.find(
+            (a) => a.relative_path === rel || (Array.isArray(a.extra_outputs) && a.extra_outputs.includes(rel))
+          );
+          const isExistingOwnRel =
+            isForceExisting &&
+            (rel === dup.existing.relative_path ||
+              (Array.isArray(dup.existing.extra_outputs) && dup.existing.extra_outputs.includes(rel)));
+          const isSameId =
+            isExistingOwnRel ||
+            (owner &&
+              ((isForceExisting && owner === dup.existing) ||
+                (meta.reviewId && owner.review_id === meta.reviewId) ||
+                (meta.articleKey && owner.article_key === meta.articleKey)));
+          if ((exists && !isSameId) || (owner && !isSameId)) {
+            collision = true;
+            break;
+          }
+        }
+        if (!collision) break;
+        if (!triedTimeSuffix && hhmm) {
+          triedTimeSuffix = true;
+          stemName = `${baseStem}_${hhmm[1]}${hhmm[2]}`;
+        } else {
+          stemName = `${baseStem}_${suffix++}`;
+        }
+        stemPath = path.join(targetDir, stemName);
+      }
+      fullPath = `${stemPath}${primaryExt}`;
+      fileName = path.basename(fullPath);
 
-    if (saveHtml) {
-      const htmlPath = `${stemPath}.html`;
-      await fs.writeFile(htmlPath, buildCleanHtmlDocument({ meta, bodyHtml, bodyMd: body }), "utf8");
-      extraOutputs.push(path.relative(this.outputDir, htmlPath).replace(/\\/g, "/"));
-    }
+      if (writeMd) {
+        const mdDoc = buildCleanMarkdownDocument({
+          meta,
+          body,
+          contentHash,
+          fetchedAt,
+          extraTags,
+          includeYaml,
+        });
+        await fs.writeFile(`${stemPath}.md`, mdDoc, "utf8");
+      }
 
-    if (saveJson) {
-      const jsonPath = `${stemPath}.json`;
-      await fs.writeFile(
-        jsonPath,
-        JSON.stringify({ ...meta, content_sha256: contentHash, fetched_at: fetchedAt, body }, null, 2) + "\n",
-        "utf8"
-      );
-      extraOutputs.push(path.relative(this.outputDir, jsonPath).replace(/\\/g, "/"));
-    }
+      if (saveHtml) {
+        const htmlPath = `${stemPath}.html`;
+        await fs.writeFile(htmlPath, buildCleanHtmlDocument({ meta, bodyHtml, bodyMd: body }), "utf8");
+        if (primaryExt !== ".html") {
+          extraOutputs.push(path.relative(this.outputDir, htmlPath).replace(/\\/g, "/"));
+        }
+      }
+
+      if (saveJson) {
+        const jsonPath = `${stemPath}.json`;
+        await fs.writeFile(
+          jsonPath,
+          JSON.stringify({ ...meta, content_sha256: contentHash, fetched_at: fetchedAt, body }, null, 2) + "\n",
+          "utf8"
+        );
+        if (primaryExt !== ".json") {
+          extraOutputs.push(path.relative(this.outputDir, jsonPath).replace(/\\/g, "/"));
+        }
+      }
+    });
 
     const relativePath = path.relative(this.outputDir, fullPath).replace(/\\/g, "/");
     const prev = dup.duplicate ? dup.existing : null;
@@ -489,6 +686,10 @@ export class ArticleIndexStore {
       this.data.articles.push(entry);
     }
 
+    const pIdx = findMatchingArticleIndex(this._pendingArticleUpserts, entry);
+    if (pIdx >= 0) this._pendingArticleUpserts[pIdx] = entry;
+    else this._pendingArticleUpserts.push(entry);
+
     // If this article was previously marked empty and later succeeded on force-retry, remove from skipped_empty
     this.removeKnownEmpty(meta);
 
@@ -502,30 +703,109 @@ export class ArticleIndexStore {
   }
 
   async flush() {
-    this.data.articles.sort((a, b) => {
-      const da = a.published_at || a.date || "";
-      const db = b.published_at || b.date || "";
-      if (da !== db) return db.localeCompare(da);
-      return (a.title || "").localeCompare(b.title || "", "zh-CN");
+    await fs.mkdir(this.outputDir, { recursive: true });
+    await runWithFileLock(this.indexJsonPath, async () => {
+      let diskData = { version: "2.1", updated_at: "", articles: [], skipped_empty: [] };
+      try {
+        const raw = await fs.readFile(this.indexJsonPath, "utf8");
+        if (raw.trim().length > 0) {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.articles)) {
+            throw new Error("Invalid index.json structure: expected object with articles array");
+          }
+          diskData = {
+            version: parsed.version || "2.1",
+            updated_at: parsed.updated_at || "",
+            articles: [...parsed.articles],
+            skipped_empty: Array.isArray(parsed.skipped_empty) ? [...parsed.skipped_empty] : [],
+          };
+        }
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+
+      const upsertArticle = (entry) => {
+        if (!entry || typeof entry !== "object") return;
+        const idx = findMatchingArticleIndex(diskData.articles, entry);
+        if (idx >= 0) diskData.articles[idx] = entry;
+        else diskData.articles.push(entry);
+      };
+
+      for (const entry of this._pendingArticleUpserts) {
+        upsertArticle(entry);
+      }
+      // Also merge any direct mutations pushed onto this.data.articles outside saveArticle()
+      for (const entry of this.data.articles || []) {
+        if (entry && typeof entry === "object" && !this._loadedArticleRefs.has(entry)) {
+          if (findMatchingArticleIndex(this._pendingArticleUpserts, entry) < 0) {
+            upsertArticle(entry);
+          }
+        }
+      }
+
+      for (const patch of this._pendingMetadataPatches) {
+        const idx = findMatchingArticleIndex(diskData.articles, patch.key);
+        if (idx >= 0) {
+          this.enrichExistingMetadata(diskData.articles[idx], patch.meta, { _track: false });
+        }
+      }
+
+      for (const emp of this._pendingEmptyUpserts) {
+        const idx = findMatchingEmptyIndex(diskData.skipped_empty, emp);
+        if (idx >= 0) diskData.skipped_empty[idx] = emp;
+        else diskData.skipped_empty.push(emp);
+      }
+      for (const emp of this.data.skipped_empty || []) {
+        if (emp && typeof emp === "object" && !this._loadedEmptyRefs.has(emp)) {
+          if (findMatchingEmptyIndex(this._pendingEmptyUpserts, emp) < 0) {
+            const idx = findMatchingEmptyIndex(diskData.skipped_empty, emp);
+            if (idx >= 0) diskData.skipped_empty[idx] = emp;
+            else diskData.skipped_empty.push(emp);
+          }
+        }
+      }
+      for (const meta of this._pendingEmptyRemovals) {
+        const titleKey = meta.date && meta.title ? normalizeTitleKey(meta.account, meta.date, meta.title) : "";
+        diskData.skipped_empty = diskData.skipped_empty.filter((item) => {
+          if (meta.reviewId && item.review_id && item.review_id === meta.reviewId) return false;
+          if (meta.articleKey && item.article_key && item.article_key === meta.articleKey) return false;
+          if (meta.sourceUrl && item.source_url && item.source_url === meta.sourceUrl) return false;
+          if (titleKey && item.title_key && item.title_key === titleKey) return false;
+          return true;
+        });
+      }
+
+      diskData.articles.sort((a, b) => {
+        const da = a.published_at || a.date || "";
+        const db = b.published_at || b.date || "";
+        if (da !== db) return db.localeCompare(da);
+        return (a.title || "").localeCompare(b.title || "", "zh-CN");
+      });
+      diskData.updated_at = formatLocalIsoNow();
+      await atomicWriteJson(this.indexJsonPath, diskData);
+      await this.writeMarkdownIndex(diskData);
+
+      this.data = diskData;
+      this._resetTracking();
     });
-    this.data.updated_at = formatLocalIsoNow();
-    await fs.writeFile(this.indexJsonPath, JSON.stringify(this.data, null, 2) + "\n", "utf8");
-    await this.writeMarkdownIndex();
   }
 
-  async writeMarkdownIndex() {
-    const accounts = [...new Set(this.data.articles.map((a) => a.account))];
+  async writeMarkdownIndex(targetData = this.data) {
+    const srcData = targetData || this.data;
+    const accounts = [...new Set(srcData.articles.map((a) => a.account))];
     const lines = [
       "# 公众号文章清洗归档索引",
       "",
-      `- 更新时间：${this.data.updated_at}`,
-      `- 归档总数：${this.data.articles.length} 篇（涵盖 ${accounts.length} 个公众号）`,
+      `- 更新时间：${srcData.updated_at}`,
+      `- 归档总数：${srcData.articles.length} 篇（涵盖 ${accounts.length} 个公众号）`,
       `- 证据等级说明：公众号公开文章默认标记为 \`evidence_level: C\`，供个人知识库（Obsidian / Notion / RAG）研究参考与去重溯源。`,
       "",
       "| 发布日期 | 公众号 | 标题 | 字数 | 阅读/点赞 | 原文链接 | SHA256前8位 |",
       "| :--- | :--- | :--- | ---: | ---: | :--- | :--- |",
     ];
-    for (const a of this.data.articles) {
+    for (const a of srcData.articles) {
       const safeTitle = String(a.title || "").replace(/\|/g, "\\|");
       const linkPath = encodeURI(a.relative_path);
       const srcLink = a.source_url ? `[原文](${a.source_url})` : "—";
@@ -540,7 +820,7 @@ export class ArticleIndexStore {
       );
     }
     lines.push("");
-    await fs.writeFile(this.indexMdPath, lines.join("\n"), "utf8");
+    await atomicWriteText(this.indexMdPath, lines.join("\n"));
   }
 
   async exportCsv() {
@@ -590,7 +870,7 @@ export class ArticleIndexStore {
       );
     }
     const csvWithBom = "\uFEFF" + rows.join("\r\n") + "\r\n";
-    await fs.writeFile(this.exportCsvPath, csvWithBom, "utf8");
+    await atomicWriteText(this.exportCsvPath, csvWithBom);
     return { csvPath: this.exportCsvPath, csvContent: csvWithBom, count: this.data.articles.length };
   }
 
@@ -625,7 +905,7 @@ export class ArticleIndexStore {
       );
     }
     const content = lines.join("\n") + (lines.length ? "\n" : "");
-    await fs.writeFile(this.exportJsonlPath, content, "utf8");
+    await atomicWriteText(this.exportJsonlPath, content);
     return { jsonlPath: this.exportJsonlPath, count: lines.length };
   }
 

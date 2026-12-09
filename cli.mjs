@@ -23,11 +23,14 @@ import {
 } from "./src/pipeline.mjs";
 import {
   DEFAULT_DAILY_WEREAD_LIMIT,
+  ERROR_KINDS,
+  abortableSleep,
   findChromiumExecutable,
   getDailyWeReadQuota,
   getWeReadStatus,
   openWeReadLoginWindow,
   saveWeReadAccount,
+  withCrossProcessWereadLock,
 } from "./src/weread-cdp.mjs";
 import {
   getMpAdminStatus,
@@ -36,7 +39,12 @@ import {
 } from "./src/mp-admin-cdp.mjs";
 import {
   addSubscriptions,
+  isExternalWeReadCircuitBreak,
+  isSchedulerVerifyPaused,
   loadSubscriptions,
+  readActiveWeReadBreaker,
+  readWeReadAccountProbeBreaker,
+  recordExternalWeReadCircuitBreak,
   removeSubscriptionAccount,
   runSubscriptionsCheck,
   updateSubscriptionAccount,
@@ -220,7 +228,11 @@ function parseArgs(argv) {
     else if (a === "--from" && expanded[i + 1]) opts.from = expanded[++i];
     else if (a === "--to" && expanded[i + 1]) opts.to = expanded[++i];
     else if (a === "--delay" && expanded[i + 1]) opts.delay = Number(expanded[++i]);
-    else if (a === "--daily-limit" && expanded[i + 1]) opts.dailyLimit = Number(expanded[++i]);
+    else if (a === "--daily-limit" && expanded[i + 1]) {
+      const raw = String(expanded[++i]).trim();
+      const n = raw === "" ? NaN : Number(raw);
+      if (Number.isFinite(n)) opts.dailyLimit = Math.max(0, Math.floor(n));
+    }
     else if ((a === "-n" || a === "--max") && expanded[i + 1]) opts.max = Number(expanded[++i]);
     else if (a === "--max-pages" && expanded[i + 1]) opts.maxPages = Number(expanded[++i]);
     else if (a === "--start-page" && expanded[i + 1]) opts.startPage = Number(expanded[++i]);
@@ -322,6 +334,173 @@ function spawnForegroundScript(scriptName, scriptArgs) {
     });
     child.on("exit", (code) => resolve(code ?? 0));
   });
+}
+
+export function computeWatchDelayMs(intervalMinutes, randomFn = Math.random) {
+  const baseMs = Math.max(5, Number(intervalMinutes) || 60) * 60 * 1000;
+  const jitterFactor = 0.9 + randomFn() * 0.2;
+  return Math.max(1000, Math.round(baseMs * jitterFactor));
+}
+
+function isFutureIsoTime(iso) {
+  const ms = Date.parse(String(iso || ""));
+  return Number.isFinite(ms) && ms > Date.now();
+}
+
+export async function runSubWatchLoop({
+  outputDir = DEFAULT_OUTPUT_DIR,
+  intervalMinutes = 60,
+  delayMs = 3000,
+  dailyLimit = DEFAULT_DAILY_WEREAD_LIMIT,
+  downloadImages = false,
+  saveJsonl = false,
+  force = false,
+  signal = null,
+  onProgress = null,
+  maxIterations = Infinity,
+  loadSubscriptionsFn = loadSubscriptions,
+  updateSubscriptionConfigFn = updateSubscriptionConfig,
+  runSubscriptionsCheckFn = runSubscriptionsCheck,
+  sleepFn = abortableSleep,
+  logFn = console.log,
+  errFn = console.error,
+  randomFn = Math.random,
+} = {}) {
+  const mins = Math.max(5, Number(intervalMinutes) || 60);
+  const initial = await loadSubscriptionsFn({ outputDir }).catch(() => null);
+  if (
+    initial?.scheduler?.enabled === false &&
+    (isFutureIsoTime(initial?.scheduler?.cooldownUntil) || isSchedulerVerifyPaused(initial?.scheduler))
+  ) {
+    logFn(
+      `⚠️ 订阅自动调度因安全校验/冷却保护处于暂停状态${
+        initial.scheduler.cooldownUntil ? `至 ${initial.scheduler.cooldownUntil}` : ""
+      }（${
+        initial.scheduler.cooldownReason || initial.scheduler.lastNotice || "请完成人工验证并显式解除暂停后再启动"
+      }），已退出守护。`
+    );
+    return { stoppedReason: "cooldown_paused", iterations: 0 };
+  }
+
+  const updated = await updateSubscriptionConfigFn(
+    { enabled: true, intervalMinutes: mins },
+    { outputDir, skipIfVerifyOrCooldownPaused: true }
+  );
+  if (
+    updated?.skippedDueToPause ||
+    updated?.pausedByVerifyOrCooldown ||
+    (updated?.scheduler?.enabled === false &&
+      (isFutureIsoTime(updated?.scheduler?.cooldownUntil) || isSchedulerVerifyPaused(updated?.scheduler)))
+  ) {
+    const pausedSched = updated?.scheduler || initial?.scheduler || {};
+    logFn(
+      `⚠️ 订阅自动调度因安全校验/冷却保护处于暂停状态${
+        pausedSched.cooldownUntil ? `至 ${pausedSched.cooldownUntil}` : ""
+      }（${
+        pausedSched.cooldownReason || pausedSched.lastNotice || "请完成人工验证并显式解除暂停后再启动"
+      }），已退出守护。`
+    );
+    return { stoppedReason: "cooldown_paused", iterations: 0 };
+  }
+  logFn(`已启动多公众号订阅守护模式（每 ${mins} 分钟检查一次更新，含 ±10% 拟人化抖动，按 Ctrl+C 退出）...`);
+
+  let iterations = 0;
+  let consecutiveErrors = 0;
+
+  while (!signal?.aborted && iterations < maxIterations) {
+    iterations++;
+    const current = await loadSubscriptionsFn({ outputDir }).catch(() => null);
+    if (current?.scheduler?.enabled === false) {
+      logFn("⚠️ 订阅自动调度已被暂停（scheduler.enabled=false），守护模式退出。");
+      return { stoppedReason: "scheduler_disabled", iterations };
+    }
+
+    if (isFutureIsoTime(current?.scheduler?.cooldownUntil)) {
+      const remMs =
+        Math.max(1000, Date.parse(current.scheduler.cooldownUntil) - Date.now()) + Math.floor(randomFn() * 15000);
+      logFn(
+        `⏳ 当前处于冷却保护期至 ${current.scheduler.cooldownUntil}（${
+          current.scheduler.cooldownReason || "频控保护"
+        }），等待冷却结束后恢复检查...`
+      );
+      await sleepFn(remMs, signal);
+      continue;
+    }
+
+    try {
+      const execSync = () =>
+        runSubscriptionsCheckFn({
+          outputDir,
+          trigger: "scheduled",
+          delayMs,
+          dailyLimit,
+          downloadImages,
+          saveJsonl,
+          force,
+          signal,
+          onProgress,
+        });
+      const res =
+        runSubscriptionsCheckFn === runSubscriptionsCheck
+          ? await withCrossProcessWereadLock({ kind: "cli-sub-watch", trigger: "scheduled" }, execSync, { signal })
+          : await execSync();
+      consecutiveErrors = 0;
+      if (signal?.aborted) break;
+
+      if (res?.verifyRequired || res?.schedulerPaused || res?.stopErrorKind === "verify_required") {
+        logFn(
+          `⚠️ 触发微信读书安全校验（-2041），订阅自动调度已暂停：${
+            res.stopReason || res.lastNotice || "请完成人工验证后再恢复"
+          }`
+        );
+        return { stoppedReason: "verify_required", lastResult: res, iterations };
+      }
+
+      if (res?.needsLogin) {
+        logFn("⚠️ 微信读书登录态已失效，请运行 wxclean login 重新扫码登录。将在退避后重试检查。");
+        const loginBackoff = Math.max(
+          computeWatchDelayMs(mins, randomFn),
+          Math.round(15 * 60 * 1000 * (0.9 + randomFn() * 0.2))
+        );
+        await sleepFn(loginBackoff, signal);
+        continue;
+      }
+
+      if (res?.skippedCooldown || isFutureIsoTime(res?.cooldownUntil)) {
+        const coolRem = res?.cooldownUntil
+          ? Math.max(1000, Date.parse(res.cooldownUntil) - Date.now()) + Math.floor(randomFn() * 15000)
+          : 0;
+        logFn(`⏳ ${res?.stopReason || `处于冷却保护期至 ${res?.cooldownUntil}`}，跳过本次检查并等待恢复。`);
+        await sleepFn(Math.max(computeWatchDelayMs(mins, randomFn), coolRem), signal);
+        continue;
+      }
+
+      logFn(
+        `[${new Date().toLocaleTimeString()}] 检查完成：${res?.accountsChecked || 0} 个公众号，新增 ${
+          res?.totalNewArticles || 0
+        } 篇${res?.stoppedEarly && res?.stopReason ? `（${res.stopReason}）` : ""}`
+      );
+      if (iterations >= maxIterations || signal?.aborted) break;
+      await sleepFn(computeWatchDelayMs(mins, randomFn), signal);
+    } catch (err) {
+      if (signal?.aborted) break;
+      if (err?.code === "task_conflict") {
+        logFn(`⏳ ${err.message}，本轮守护检查顺延至下一周期。`);
+        if (iterations >= maxIterations || signal?.aborted) break;
+        await sleepFn(computeWatchDelayMs(mins, randomFn), signal);
+        continue;
+      }
+      consecutiveErrors++;
+      errFn(`[${new Date().toLocaleTimeString()}] 订阅守护检查异常（第 ${consecutiveErrors} 次）：${err?.message || err}`);
+      if (iterations >= maxIterations || signal?.aborted) break;
+      const expMs = Math.min(15 * 60 * 1000, 30 * 1000 * Math.pow(2, Math.min(consecutiveErrors - 1, 5)));
+      const cappedMs = Math.min(expMs, Math.max(1000, mins * 60 * 1000));
+      const jitteredBackoff = Math.max(1000, Math.round(cappedMs * (0.9 + randomFn() * 0.2)));
+      await sleepFn(jitteredBackoff, signal);
+    }
+  }
+
+  return { stoppedReason: signal?.aborted ? "aborted" : "max_iterations", iterations };
 }
 
 async function main() {
@@ -465,12 +644,66 @@ async function main() {
     process.exit(exitCode);
   }
 
+  const stopAc = new AbortController();
+  const onStop = (sig) => {
+    if (!stopAc.signal.aborted) {
+      stopAc.abort(new Error(`cli_signal_${sig || "SIGINT"}`));
+    }
+  };
+  const onSigint = () => onStop("SIGINT");
+  const onSigterm = () => onStop("SIGTERM");
+  process.on("SIGINT", onSigint);
+  process.on("SIGTERM", onSigterm);
+  try {
+
+  const runCliWithWereadLock = async (kind, fn) => {
+    try {
+      return await withCrossProcessWereadLock({ kind, trigger: "cli" }, fn, { signal: stopAc.signal });
+    } catch (err) {
+      if (err?.code === "task_conflict") {
+        if (opts.json) {
+          console.log(JSON.stringify({ error: err.message, code: "task_conflict", activeTask: err.activeTask }, null, 2));
+        } else {
+          console.error(`⚠️ ${err.message}`);
+        }
+        process.exit(1);
+      }
+      throw err;
+    }
+  };
+
   // --- WeRead Full-History & MP Name Search ---
+  const persistWeReadProbeBreaker = async (probeRes) => {
+    if (
+      !probeRes ||
+      !(probeRes.verifyRequired || (probeRes.rateLimited && !probeRes.softRateLimit))
+    ) {
+      return;
+    }
+    await recordExternalWeReadCircuitBreak(
+      {
+        verifyRequired: Boolean(probeRes.verifyRequired),
+        rateLimited: Boolean(probeRes.rateLimited),
+        softRateLimit: Boolean(probeRes.softRateLimit),
+        stopErrorKind:
+          probeRes.errorKind ||
+          (probeRes.verifyRequired ? ERROR_KINDS.VERIFY_REQUIRED : ERROR_KINDS.RATE_LIMIT),
+        stopReason: probeRes.errMsg || probeRes.transientError || "",
+      },
+      { outputDir: opts.out }
+    ).catch(() => {});
+  };
+
   if (command === "weread-login" || command === "login") {
-    const res = await openWeReadLoginWindow();
+    const res = await runCliWithWereadLock("cli-weread-login", () =>
+      openWeReadLoginWindow({ signal: stopAc.signal })
+    );
+    await persistWeReadProbeBreaker(res);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
-    } else if (res.loggedIn) {
+    } else if (res.verifyRequired || res.rateLimited) {
+      console.error(`⚠️ ${res.errMsg || res.transientError || "微信读书触发风控保护，已暂停订阅调度"}`);
+    } else if (res.loggedIn && !res.probeFailed) {
       console.log(`✓ 微信读书已登录（${res.userName || `vid:${res.vid}`}），持久化目录：${res.profileDir}`);
     } else {
       console.log(`已打开 ${res.browserName} 访问 https://weread.qq.com/，请在弹出的窗口中完成微信扫码登录。`);
@@ -480,7 +713,41 @@ async function main() {
   }
 
   if (command === "weread-status") {
-    const res = await getWeReadStatus({ probeApi: true });
+    const res = await runCliWithWereadLock("cli-weread-status", async () => {
+      const breaker = await readActiveWeReadBreaker({ outputDir: opts.out, signal: stopAc.signal });
+      const effectiveBreaker = !breaker?.active
+        ? await readWeReadAccountProbeBreaker({ outputDir: opts.out, signal: stopAc.signal })
+        : breaker;
+      if (effectiveBreaker?.active) {
+        const passive = await getWeReadStatus({
+          probeApi: false,
+          autoRenew: false,
+          createTargetIfMissing: false,
+          signal: stopAc.signal,
+        });
+        return {
+          ...passive,
+          loggedIn: false,
+          verified: false,
+          probeFailed: true,
+          probeApi: false,
+          probeBlocked: true,
+          verifyRequired: Boolean(effectiveBreaker.verifyPaused),
+          rateLimited: Boolean(!effectiveBreaker.verifyPaused && effectiveBreaker.cooldownActive),
+          cooldownUntil: effectiveBreaker.cooldownUntil || "",
+          cooldownReason: effectiveBreaker.cooldownReason || "",
+          errorKind:
+            effectiveBreaker.stopErrorKind ||
+            (effectiveBreaker.verifyPaused ? ERROR_KINDS.VERIFY_REQUIRED : ERROR_KINDS.RATE_LIMIT),
+          errMsg: effectiveBreaker.message,
+          transientError: effectiveBreaker.message,
+        };
+      }
+      return await getWeReadStatus({ probeApi: true, signal: stopAc.signal });
+    });
+    if (!res?.probeBlocked) {
+      await persistWeReadProbeBreaker(res);
+    }
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -490,18 +757,57 @@ async function main() {
       console.error("错误：请提供公众号名称、文章链接、含 __biz 的合集链接，或 MP_WXS_<数字>");
       process.exit(1);
     }
-    const res = await inspectWeReadAccounts(args, {
-      outputDir: opts.out,
-      dateFrom: opts.from,
-      dateTo: opts.to,
-      minReads: opts.minReads,
-      onlyOriginal: opts.onlyOriginal,
-      maxArticles: opts.max,
-      maxPages: opts.maxPages,
-      startPage: opts.startPage,
-      delayMs: opts.delay,
-      onProgress: progressLogger,
+    const outcome = await runCliWithWereadLock("cli-weread-list", async () => {
+      const breaker = await readActiveWeReadBreaker({ outputDir: opts.out });
+      if (breaker.active) {
+        return {
+          blocked: true,
+          breaker,
+          res: {
+            stoppedEarly: true,
+            skippedCooldown: true,
+            verifyRequired: Boolean(breaker.verifyPaused),
+            rateLimited: Boolean(!breaker.verifyPaused && breaker.cooldownActive),
+            cooldownUntil: breaker.cooldownUntil || "",
+            cooldownReason: breaker.cooldownReason || "",
+            stopErrorKind: breaker.stopErrorKind,
+            stopReason: breaker.message,
+            articleCount: 0,
+            newCount: 0,
+            archivedCount: 0,
+            emptyCount: 0,
+            accounts: [],
+            articles: [],
+          },
+        };
+      }
+      const res = await inspectWeReadAccounts(args, {
+        outputDir: opts.out,
+        dateFrom: opts.from,
+        dateTo: opts.to,
+        minReads: opts.minReads,
+        onlyOriginal: opts.onlyOriginal,
+        maxArticles: opts.max,
+        maxPages: opts.maxPages,
+        startPage: opts.startPage,
+        delayMs: Math.max(800, Number.isFinite(Number(opts.delay)) ? Number(opts.delay) : 3000),
+        signal: stopAc.signal,
+        onProgress: progressLogger,
+      });
+      if (isExternalWeReadCircuitBreak(res)) {
+        await recordExternalWeReadCircuitBreak(res, { outputDir: opts.out }).catch(() => {});
+      }
+      return { blocked: false, res };
     });
+    if (outcome.blocked) {
+      if (opts.json) {
+        console.log(JSON.stringify(outcome.res, null, 2));
+      } else {
+        console.log(`⚠️ ${outcome.breaker.message}`);
+      }
+      return;
+    }
+    const res = outcome.res;
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
@@ -528,35 +834,69 @@ async function main() {
       console.error("错误：请提供公众号名称、文章链接、含 __biz 的合集链接，或 MP_WXS_<数字>");
       process.exit(1);
     }
-    const res = await syncWeReadAccounts(args, {
-      outputDir: opts.out,
-      dateFrom: opts.from,
-      dateTo: opts.to,
-      minReads: opts.minReads,
-      minWords: opts.minWords,
-      onlyOriginal: opts.onlyOriginal,
-      maxArticles: opts.max,
-      maxPages: opts.maxPages,
-      startPage: opts.startPage,
-      delayMs: opts.delay,
-      dailyLimit: opts.dailyLimit,
-      downloadImages: opts.downloadImages,
-      includeYaml: opts.includeYaml,
-      includeDatePrefix: opts.includeDatePrefix,
-      saveHtml: opts.saveHtml,
-      saveJson: opts.saveJson,
-      force: opts.force,
-      extraTags: opts.tags,
-      saveJsonl: opts.jsonl,
-      onProgress: progressLogger,
+    const outcome = await runCliWithWereadLock("cli-weread-sync", async () => {
+      const breaker = await readActiveWeReadBreaker({ outputDir: opts.out });
+      if (breaker.active) {
+        return {
+          blocked: true,
+          res: {
+            stoppedEarly: true,
+            skippedCooldown: true,
+            verifyRequired: Boolean(breaker.verifyPaused),
+            rateLimited: Boolean(!breaker.verifyPaused && breaker.cooldownActive),
+            cooldownUntil: breaker.cooldownUntil || "",
+            cooldownReason: breaker.cooldownReason || "",
+            stopErrorKind: breaker.stopErrorKind,
+            stopReason: breaker.message,
+            saved: 0,
+            updated: 0,
+            skipped: 0,
+            filteredOut: 0,
+            errors: 0,
+            items: [],
+          },
+        };
+      }
+      const res = await syncWeReadAccounts(args, {
+        outputDir: opts.out,
+        dateFrom: opts.from,
+        dateTo: opts.to,
+        minReads: opts.minReads,
+        minWords: opts.minWords,
+        onlyOriginal: opts.onlyOriginal,
+        maxArticles: opts.max,
+        maxPages: opts.maxPages,
+        startPage: opts.startPage,
+        delayMs: Math.max(800, Number.isFinite(Number(opts.delay)) ? Number(opts.delay) : 3000),
+        dailyLimit: opts.dailyLimit,
+        downloadImages: opts.downloadImages,
+        includeYaml: opts.includeYaml,
+        includeDatePrefix: opts.includeDatePrefix,
+        saveHtml: opts.saveHtml,
+        saveJson: opts.saveJson,
+        force: opts.force,
+        extraTags: opts.tags,
+        saveJsonl: opts.jsonl,
+        signal: stopAc.signal,
+        onProgress: progressLogger,
+      });
+      if (isExternalWeReadCircuitBreak(res)) {
+        await recordExternalWeReadCircuitBreak(res, { outputDir: opts.out }).catch(() => {});
+      }
+      return { blocked: false, res };
     });
+    if (outcome.blocked) {
+      renderSummary("微信读书通道同步结果", outcome.res, opts.json);
+      return;
+    }
+    const res = outcome.res;
     renderSummary("微信读书通道同步结果", res, opts.json);
     if (!opts.json && res.jsonlFile) console.log(`JSONL 文件: ${res.jsonlFile}`);
     return;
   }
 
   if (command === "mp-login") {
-    const res = await openMpAdminLoginWindow({ includeQr: false });
+    const res = await openMpAdminLoginWindow({ includeQr: false, signal: stopAc.signal });
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else if (res.loggedIn) {
@@ -568,7 +908,7 @@ async function main() {
   }
 
   if (command === "mp-status") {
-    const res = await getMpAdminStatus({ probeApi: true });
+    const res = await getMpAdminStatus({ probeApi: true, signal: stopAc.signal });
     console.log(JSON.stringify(res, null, 2));
     return;
   }
@@ -579,7 +919,7 @@ async function main() {
       console.error("错误：请提供要搜索的公众号名称，例如：wxclean search 晚点LatePost");
       process.exit(1);
     }
-    const res = await searchMpAdminAccountsByName(query, { count: 8, autoLaunch: true });
+    const res = await searchMpAdminAccountsByName(query, { count: 8, autoLaunch: true, signal: stopAc.signal });
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else if (!res.ok) {
@@ -630,12 +970,19 @@ async function main() {
       console.error("错误：请提供至少一个公众号名称、文章链接、合集链接或 MP_WXS_<数字>");
       process.exit(1);
     }
-    const res = await addSubscriptions(args, {
-      outputDir: opts.out,
-      category: opts.category,
-      since: opts.from,
-      tags: opts.tags,
-      onProgress: progressLogger,
+    const res = await runCliWithWereadLock("cli-sub-add", async () => {
+      const r = await addSubscriptions(args, {
+        outputDir: opts.out,
+        category: opts.category,
+        since: opts.from,
+        tags: opts.tags,
+        signal: stopAc.signal,
+        onProgress: progressLogger,
+      });
+      if (isExternalWeReadCircuitBreak(r)) {
+        await recordExternalWeReadCircuitBreak(r, { outputDir: opts.out }).catch(() => {});
+      }
+      return r;
     });
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
@@ -646,6 +993,9 @@ async function main() {
       console.log(`订阅成功：新增 ${res.added.length} 个，已存在并启用 ${res.existing.length} 个`);
       for (const a of [...res.added, ...res.existing]) {
         console.log(`  - ${a.name} (${a.bookId}) [分组: ${a.category}]`);
+      }
+      if ((res.verifyRequired || res.rateLimited || res.needsLogin) && (res.stopReason || res.stopMessage)) {
+        console.log(`⚠️ ${res.stopReason || res.stopMessage}`);
       }
     }
     return;
@@ -684,16 +1034,20 @@ async function main() {
   }
 
   if (command === "sub-sync") {
-    const res = await runSubscriptionsCheck({
-      outputDir: opts.out,
-      bookId: opts.bookId,
-      trigger: "cli",
-      delayMs: opts.delay,
-      dailyLimit: opts.dailyLimit,
-      downloadImages: opts.downloadImages,
-      saveJsonl: opts.jsonl,
-      onProgress: progressLogger,
-    });
+    const res = await runCliWithWereadLock("cli-sub-sync", () =>
+      runSubscriptionsCheck({
+        outputDir: opts.out,
+        bookId: opts.bookId,
+        trigger: "cli",
+        delayMs: Math.max(800, Number.isFinite(Number(opts.delay)) ? Number(opts.delay) : 3000),
+        dailyLimit: opts.dailyLimit,
+        downloadImages: opts.downloadImages,
+        saveJsonl: opts.jsonl,
+        force: Boolean(opts.force),
+        signal: stopAc.signal,
+        onProgress: progressLogger,
+      })
+    );
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
@@ -709,25 +1063,18 @@ async function main() {
 
   if (command === "sub-watch") {
     const mins = Math.max(5, Number(opts.interval) || 60);
-    await updateSubscriptionConfig({ enabled: true, intervalMinutes: mins }, { outputDir: opts.out });
-    console.log(`已启动多公众号订阅守护模式（每 ${mins} 分钟检查一次更新，按 Ctrl+C 退出）...`);
-    while (true) {
-      const res = await runSubscriptionsCheck({
-        outputDir: opts.out,
-        trigger: "scheduled",
-        delayMs: opts.delay,
-        dailyLimit: opts.dailyLimit,
-        downloadImages: opts.downloadImages,
-        saveJsonl: opts.jsonl,
-        onProgress: progressLogger,
-      });
-      console.log(
-        `[${new Date().toLocaleTimeString()}] 检查完成：${res.accountsChecked} 个公众号，新增 ${res.totalNewArticles} 篇${
-          res.stoppedEarly ? `（${res.stopReason}）` : ""
-        }`
-      );
-      await new Promise((r) => setTimeout(r, mins * 60 * 1000));
-    }
+    await runSubWatchLoop({
+      outputDir: opts.out,
+      intervalMinutes: mins,
+      delayMs: Math.max(800, Number.isFinite(Number(opts.delay)) ? Number(opts.delay) : 3000),
+      dailyLimit: opts.dailyLimit,
+      downloadImages: opts.downloadImages,
+      saveJsonl: opts.jsonl,
+      force: opts.force,
+      signal: stopAc.signal,
+      onProgress: progressLogger,
+    });
+    return;
   }
 
   // --- Public Fetch & Local Clean ---
@@ -742,6 +1089,7 @@ async function main() {
       dateTo: opts.to,
       delayMs: opts.delay,
       discoverRelated: true,
+      signal: stopAc.signal,
       onProgress: opts.json ? null : (e) => console.error(e.message || ""),
     });
     if (opts.json) {
@@ -772,6 +1120,7 @@ async function main() {
         saveJson: opts.saveJson,
         force: opts.force,
         extraTags: opts.tags,
+        signal: stopAc.signal,
       });
       renderSummary("单篇抓取结果", res, opts.json);
     } else {
@@ -791,6 +1140,7 @@ async function main() {
         downloadImages: opts.downloadImages,
         force: opts.force,
         extraTags: opts.tags,
+        signal: stopAc.signal,
         onProgress: progressLogger,
       });
       renderSummary("批量抓取结果", res, opts.json);
@@ -819,6 +1169,7 @@ async function main() {
       downloadImages: opts.downloadImages,
       force: opts.force,
       extraTags: opts.tags,
+      signal: stopAc.signal,
       onProgress: progressLogger,
     });
     renderSummary("批量抓取结果", res, opts.json);
@@ -844,6 +1195,7 @@ async function main() {
       downloadImages: opts.downloadImages,
       force: opts.force,
       extraTags: opts.tags,
+      signal: stopAc.signal,
       onProgress: progressLogger,
     });
     renderSummary("合集抓取结果", res, opts.json);
@@ -868,6 +1220,7 @@ async function main() {
       force: opts.force,
       extraTags: opts.tags,
       accountHint: opts.account,
+      signal: stopAc.signal,
     });
     renderSummary("本地目录深度清洗结果", res, opts.json);
     return;
@@ -1056,9 +1409,23 @@ async function main() {
 
   console.error(`未知命令: ${command}\n运行 wxclean --help 查看所有可用命令。`);
   process.exit(1);
+  } finally {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  }
 }
 
-main().catch((err) => {
-  console.error("执行失败:", err?.message || err);
-  process.exit(1);
-});
+const isDirectRun = (() => {
+  try {
+    return Boolean(process.argv[1]) && fsSync.realpathSync(process.argv[1]) === fsSync.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error("执行失败:", err?.message || err);
+    process.exit(1);
+  });
+}

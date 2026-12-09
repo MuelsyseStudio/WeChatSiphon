@@ -13,7 +13,15 @@ import {
   searchCleanedIndex,
   syncWeReadAccounts,
 } from "./pipeline.mjs";
-import { getWeReadStatus, openWeReadLoginWindow } from "./weread-cdp.mjs";
+import {
+  ERROR_KINDS,
+  WEREAD_CDP_PORT,
+  WEREAD_PROFILE_DIR,
+  getRuntimeLockTargetPath,
+  getWeReadStatus,
+  openWeReadLoginWindow,
+  tryAcquireCrossProcessLock,
+} from "./weread-cdp.mjs";
 import {
   getMpAdminStatus,
   openMpAdminLoginWindow,
@@ -21,7 +29,11 @@ import {
 } from "./mp-admin-cdp.mjs";
 import {
   addSubscriptions,
+  isExternalWeReadCircuitBreak,
   loadSubscriptions,
+  readActiveWeReadBreaker,
+  readWeReadAccountProbeBreaker,
+  recordExternalWeReadCircuitBreak,
   removeSubscriptionAccount,
   runSubscriptionsCheck,
   updateSubscriptionAccount,
@@ -202,6 +214,7 @@ export const MCP_TOOLS = [
         max_pages: { type: "number", description: "最多翻页数，默认 50" },
         start_page: { type: "number", description: "起始页码，默认 1" },
         delay_ms: { type: "number", description: "分页请求间隔毫秒数，默认 2000" },
+        force: { type: "boolean", description: "保留兼容参数（不会跳过冷却或安全校验熔断保护），默认 false" },
       },
       required: ["inputs"],
     },
@@ -258,6 +271,7 @@ export const MCP_TOOLS = [
         category: { type: "string", description: "add 操作时的分组标签，默认 默认分组" },
         since: { type: "string", description: "add 操作时的起始追踪日期 YYYY-MM-DD（可选）" },
         interval_minutes: { type: "number", description: "configure 操作时的定时检查间隔分钟数（5~1440）" },
+        clear_cooldown: { type: "boolean", description: "configure 操作时是否显式清除频控冷却/安全校验暂停状态" },
         output_dir: { type: "string", description: `归档目录，默认：${DEFAULT_OUTPUT_DIR}` },
       },
       required: ["action"],
@@ -275,6 +289,7 @@ export const MCP_TOOLS = [
         delay_ms: { type: "number", description: "请求间隔毫秒数，默认读取订阅配置（4000ms）" },
         download_images: { type: "boolean", description: "是否本地化下载图片" },
         save_jsonl: { type: "boolean", description: "是否同步导出 wechat_articles.jsonl" },
+        force: { type: "boolean", description: "是否忽略去重（不会跳过冷却或安全校验熔断保护），默认 false" },
       },
     },
   },
@@ -353,248 +368,488 @@ export const MCP_TOOLS = [
   },
 ];
 
-export async function executeMcpTool(name, args = {}) {
+let localMcpActiveTask = null;
+
+export function requiresWereadCdpLock(name, args = {}) {
   switch (name) {
-    case "fetch_wechat_article":
-      return await fetchSingleArticle(args.url, {
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        downloadImages: Boolean(args.download_images),
-        saveHtml: Boolean(args.save_html),
-        saveJson: Boolean(args.save_json),
-        onlyOriginal: Boolean(args.only_original),
-        force: Boolean(args.force),
-        extraTags: Array.isArray(args.tags) ? args.tags : [],
-      });
-
-    case "batch_fetch_wechat_articles":
-      return await batchFetchInputs(args.inputs, {
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 1500,
-        maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
-        minWords: typeof args.min_words === "number" ? args.min_words : 0,
-        onlyOriginal: Boolean(args.only_original),
-        discoverRelated: Boolean(args.discover_related),
-        downloadImages: Boolean(args.download_images),
-        force: Boolean(args.force),
-        extraTags: Array.isArray(args.tags) ? args.tags : [],
-      });
-
-    case "fetch_wechat_album":
-      return await fetchAlbum(args.album_url, {
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 1500,
-        maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
-        downloadImages: Boolean(args.download_images),
-        force: Boolean(args.force),
-        extraTags: Array.isArray(args.tags) ? args.tags : [],
-      });
-
-    case "clean_local_wechat_dir":
-      return await cleanLocalDirectory(args.input_dir, {
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        accountHint: args.account_hint || "",
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        force: Boolean(args.force),
-        extraTags: Array.isArray(args.tags) ? args.tags : [],
-      });
-
-    case "search_cleaned_articles":
-      return await searchCleanedIndex({
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        account: args.account || "",
-        keyword: args.keyword || "",
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        limit: typeof args.limit === "number" ? args.limit : 50,
-      });
-
-    case "inspect_wechat_links":
-      return await inspectInputs(args.inputs, {
-        maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 2000,
-        discoverRelated: args.discover_related !== false,
-      });
-
-    case "export_cleaned_articles_csv": {
-      const { csvPath, count } = await exportArticlesCsv({
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-      });
-      return { status: "success", csvPath, count };
-    }
-
-    case "weread_login_status": {
-      if (args.open_browser) {
-        return await openWeReadLoginWindow();
-      }
-      return await getWeReadStatus({ probeApi: args.probe_api !== false });
-    }
-
     case "weread_list_articles":
-      return await inspectWeReadAccounts(args.inputs, {
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        minReads: typeof args.min_reads === "number" ? args.min_reads : 0,
-        maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
-        maxPages: typeof args.max_pages === "number" ? args.max_pages : 50,
-        startPage: typeof args.start_page === "number" ? args.start_page : 1,
-        delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 2000,
-      });
-
     case "weread_sync_articles":
-      return await syncWeReadAccounts(args.inputs, {
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        dateFrom: args.date_from || "",
-        dateTo: args.date_to || "",
-        minReads: typeof args.min_reads === "number" ? args.min_reads : 0,
-        minWords: typeof args.min_words === "number" ? args.min_words : 0,
-        onlyOriginal: Boolean(args.only_original),
-        maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
-        maxPages: typeof args.max_pages === "number" ? args.max_pages : 50,
-        startPage: typeof args.start_page === "number" ? args.start_page : 1,
-        delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 2500,
-        downloadImages: Boolean(args.download_images),
-        saveJsonl: Boolean(args.save_jsonl),
-        force: Boolean(args.force),
-        extraTags: Array.isArray(args.tags) ? args.tags : [],
-      });
-
-    case "manage_wechat_subscriptions": {
-      const outputDir = args.output_dir || DEFAULT_OUTPUT_DIR;
-      const action = args.action;
-      if (action === "list") {
-        return await loadSubscriptions({ outputDir });
-      }
-      if (action === "add") {
-        return await addSubscriptions(args.inputs || [], {
-          outputDir,
-          category: args.category || "默认分组",
-          since: args.since || "",
-        });
-      }
-      if (action === "remove") {
-        return await removeSubscriptionAccount(args.book_id, { outputDir });
-      }
-      if (action === "toggle") {
-        return await updateSubscriptionAccount(
-          args.book_id,
-          { enabled: Boolean(args.enabled) },
-          { outputDir }
-        );
-      }
-      if (action === "configure") {
-        return await updateSubscriptionConfig(
-          {
-            ...(typeof args.enabled === "boolean" ? { enabled: args.enabled } : {}),
-            ...(typeof args.interval_minutes === "number" ? { intervalMinutes: args.interval_minutes } : {}),
-          },
-          { outputDir }
-        );
-      }
-      throw new Error(`Unsupported subscription action: ${action}`);
-    }
-
     case "sync_wechat_subscriptions":
-      return await runSubscriptionsCheck({
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        bookId: args.book_id || "",
-        trigger: "mcp",
-        delayMs: typeof args.delay_ms === "number" ? args.delay_ms : null,
-        downloadImages: typeof args.download_images === "boolean" ? args.download_images : null,
-        saveJsonl: typeof args.save_jsonl === "boolean" ? args.save_jsonl : null,
-      });
-
-    case "mp_admin_login_status":
-      return args.open_browser
-        ? await openMpAdminLoginWindow({ includeQr: false })
-        : await getMpAdminStatus({ probeApi: args.probe_api !== false });
-
     case "mp_admin_search_account":
-      return await searchMpAdminAccountsByName(args.query, {
-        count: typeof args.count === "number" ? Math.max(1, Math.min(10, args.count)) : 5,
-        autoLaunch: true,
-      });
-
-    case "manage_push_channels": {
-      const action = String(args.action || "list").toLowerCase();
-      if (action === "list") {
-        const cfg = await loadPushConfig();
-        return {
-          settings: cfg.settings,
-          channels: cfg.channels.map((c) => ({
-            id: c.id,
-            name: c.name,
-            type: c.type,
-            enabled: c.enabled,
-            targetHint: maskTargetHint(c),
-            lastSentAt: c.lastSentAt,
-            lastStatus: c.lastStatus,
-            lastError: c.lastError,
-          })),
-          recentHistory: cfg.history.slice(0, 5),
-        };
-      }
-      if (action === "add") {
-        const res = await upsertPushChannel({
-          id: args.id,
-          name: args.name,
-          type: args.type,
-          enabled: args.enabled !== false,
-          webhookUrl: args.webhook_url,
-          secret: args.secret,
-          appToken: args.app_token,
-          topicIds: args.topic_ids,
-          uids: args.uids,
-        });
-        return { ok: true, channel: { ...res.channel, targetHint: maskTargetHint(res.channel) } };
-      }
-      if (action === "toggle") {
-        if (!args.id) throw new Error("toggle 操作必须提供通道 id");
-        return await togglePushChannel(args.id, args.enabled);
-      }
-      if (action === "remove") {
-        if (!args.id) throw new Error("remove 操作必须提供通道 id");
-        return await removePushChannel(args.id);
-      }
-      if (action === "configure") {
-        return await updatePushSettings({
-          ...(typeof args.push_on_new_articles === "boolean" ? { pushOnNewArticles: args.push_on_new_articles } : {}),
-          ...(typeof args.daily_digest_enabled === "boolean" ? { dailyDigestEnabled: args.daily_digest_enabled } : {}),
-          ...(args.daily_digest_time ? { dailyDigestTime: args.daily_digest_time } : {}),
-          ...(args.lookback_hours !== undefined ? { lookbackHours: Number(args.lookback_hours) } : {}),
-        });
-      }
-      if (action === "test") {
-        if (!args.id) throw new Error("test 操作必须提供通道 id");
-        return await sendTestPush(args.id);
-      }
-      throw new Error(`Unsupported push action: ${action}`);
-    }
-
-    case "send_daily_digest":
-      return await runDailyDigestPush({
-        outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
-        trigger: "mcp",
-        hours: typeof args.hours === "number" ? args.hours : null,
-        accounts: Array.isArray(args.accounts) ? args.accounts : null,
-        maxArticles: typeof args.max_articles === "number" ? args.max_articles : null,
-        channelIds: Array.isArray(args.channel_ids) ? args.channel_ids : [],
-        previewOnly: args.preview_only !== false,
-      });
-
+      return true;
+    case "manage_wechat_subscriptions":
+      return args?.action === "add";
+    case "weread_login_status":
+    case "mp_admin_login_status":
+      return Boolean(args?.open_browser) || args?.probe_api !== false;
     default:
-      throw new Error(`Unknown tool: ${name}`);
+      return false;
   }
 }
 
-export async function handleJsonRpcMessage(msg) {
+async function defaultWithWereadLock(meta, fn) {
+  if (localMcpActiveTask) {
+    const activeTask = { ...localMcpActiveTask };
+    throw Object.assign(
+      new Error(`已有微信读书/CDP 任务正在执行（${activeTask.kind}），请稍候完成或中止后再试`),
+      { code: "task_conflict", activeTask }
+    );
+  }
+  const token = {
+    kind: meta?.kind || "mcp",
+    jobId: meta?.jobId || null,
+    trigger: meta?.trigger || "mcp",
+    pid: process.pid,
+    startedAt: new Date().toISOString(),
+  };
+  localMcpActiveTask = token;
+  let osLock = null;
+  try {
+    const lockTarget = getRuntimeLockTargetPath({
+      kind: "weread-task",
+      port: WEREAD_CDP_PORT,
+      profileDir: WEREAD_PROFILE_DIR,
+    });
+    osLock = await tryAcquireCrossProcessLock(lockTarget, {
+      kind: token.kind,
+      jobId: token.jobId,
+      trigger: token.trigger,
+      startedAt: token.startedAt,
+    });
+    if (!osLock.ok) {
+      throw Object.assign(
+        new Error(`已有微信读书/CDP 任务正在执行（${osLock.activeTask?.kind || "unknown"}），请稍候完成或中止后再试`),
+        { code: "task_conflict", activeTask: osLock.activeTask }
+      );
+    }
+    return await fn({ signal: meta?.signal || null });
+  } finally {
+    if (osLock?.ok) {
+      await osLock.release();
+    }
+    if (localMcpActiveTask === token) localMcpActiveTask = null;
+  }
+}
+
+export async function executeMcpTool(name, args = {}, context = {}) {
+  const withLock = typeof context?.withWereadLock === "function" ? context.withWereadLock : defaultWithWereadLock;
+  const isBusy = () => Boolean(context?.isWereadBusy ? context.isWereadBusy() : localMcpActiveTask);
+
+  const runTool = async (effectiveSignal = null) => {
+    switch (name) {
+      case "fetch_wechat_article":
+        return await fetchSingleArticle(args.url, {
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          downloadImages: Boolean(args.download_images),
+          saveHtml: Boolean(args.save_html),
+          saveJson: Boolean(args.save_json),
+          onlyOriginal: Boolean(args.only_original),
+          force: Boolean(args.force),
+          extraTags: Array.isArray(args.tags) ? args.tags : [],
+          signal: effectiveSignal,
+        });
+
+      case "batch_fetch_wechat_articles":
+        return await batchFetchInputs(args.inputs, {
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 1500,
+          maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
+          minWords: typeof args.min_words === "number" ? args.min_words : 0,
+          onlyOriginal: Boolean(args.only_original),
+          discoverRelated: Boolean(args.discover_related),
+          downloadImages: Boolean(args.download_images),
+          force: Boolean(args.force),
+          extraTags: Array.isArray(args.tags) ? args.tags : [],
+          signal: effectiveSignal,
+        });
+
+      case "fetch_wechat_album":
+        return await fetchAlbum(args.album_url, {
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 1500,
+          maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
+          downloadImages: Boolean(args.download_images),
+          force: Boolean(args.force),
+          extraTags: Array.isArray(args.tags) ? args.tags : [],
+          signal: effectiveSignal,
+        });
+
+      case "clean_local_wechat_dir":
+        return await cleanLocalDirectory(args.input_dir, {
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          accountHint: args.account_hint || "",
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          force: Boolean(args.force),
+          extraTags: Array.isArray(args.tags) ? args.tags : [],
+          signal: effectiveSignal,
+        });
+
+      case "search_cleaned_articles":
+        return await searchCleanedIndex({
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          account: args.account || "",
+          keyword: args.keyword || "",
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          limit: typeof args.limit === "number" ? args.limit : 50,
+        });
+
+      case "inspect_wechat_links":
+        return await inspectInputs(args.inputs, {
+          maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          delayMs: typeof args.delay_ms === "number" ? args.delay_ms : 2000,
+          discoverRelated: args.discover_related !== false,
+          signal: effectiveSignal,
+        });
+
+      case "export_cleaned_articles_csv": {
+        const { csvPath, count } = await exportArticlesCsv({
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+        });
+        return { status: "success", csvPath, count };
+      }
+
+      case "weread_login_status": {
+        if (effectiveSignal?.aborted) {
+          throw Object.assign(new Error("用户手动中止任务"), { code: "aborted", errorKind: "aborted" });
+        }
+        const outDir = args.output_dir || DEFAULT_OUTPUT_DIR;
+        const subsOpt = context?.subscriptionsPath ? { subscriptionsPath: context.subscriptionsPath } : {};
+        let res;
+        if (args.open_browser) {
+          res = await openWeReadLoginWindow({ signal: effectiveSignal });
+        } else {
+          const probeApi = args.probe_api !== false;
+          const breaker = probeApi
+            ? await readActiveWeReadBreaker({ outputDir: outDir, ...subsOpt, signal: effectiveSignal })
+            : null;
+          const effectiveBreaker =
+            probeApi && !breaker?.active
+              ? await readWeReadAccountProbeBreaker({ outputDir: outDir, ...subsOpt, signal: effectiveSignal })
+              : breaker;
+          if (probeApi && effectiveBreaker?.active) {
+            const passive = await getWeReadStatus({
+              probeApi: false,
+              autoRenew: false,
+              createTargetIfMissing: false,
+              signal: effectiveSignal,
+            });
+            res = {
+              ...passive,
+              loggedIn: false,
+              verified: false,
+              probeFailed: true,
+              probeApi: false,
+              probeBlocked: true,
+              verifyRequired: Boolean(effectiveBreaker.verifyPaused),
+              rateLimited: Boolean(!effectiveBreaker.verifyPaused && effectiveBreaker.cooldownActive),
+              cooldownUntil: effectiveBreaker.cooldownUntil || "",
+              cooldownReason: effectiveBreaker.cooldownReason || "",
+              errorKind:
+                effectiveBreaker.stopErrorKind ||
+                (effectiveBreaker.verifyPaused ? ERROR_KINDS.VERIFY_REQUIRED : ERROR_KINDS.RATE_LIMIT),
+              errMsg: effectiveBreaker.message,
+              transientError: effectiveBreaker.message,
+            };
+          } else {
+            res = await getWeReadStatus({
+              probeApi,
+              autoRenew: probeApi && !isBusy(),
+              signal: effectiveSignal,
+            });
+          }
+        }
+        if (!res?.probeBlocked && (res?.verifyRequired || (res?.rateLimited && !res?.softRateLimit))) {
+          await recordExternalWeReadCircuitBreak(
+            {
+              verifyRequired: Boolean(res.verifyRequired),
+              rateLimited: Boolean(res.rateLimited),
+              softRateLimit: Boolean(res.softRateLimit),
+              stopErrorKind: res.errorKind || (res.verifyRequired ? "verify_required" : "rate_limit"),
+              stopReason: res.errMsg || res.transientError || "",
+            },
+            { outputDir: outDir, ...subsOpt }
+          ).catch(() => {});
+          await context?.onSubscriptionsChanged?.();
+        }
+        return res;
+      }
+
+      case "weread_list_articles": {
+        const outDir = args.output_dir || DEFAULT_OUTPUT_DIR;
+        const subsOpt = context?.subscriptionsPath ? { subscriptionsPath: context.subscriptionsPath } : {};
+        const breaker = await readActiveWeReadBreaker({ outputDir: outDir, ...subsOpt, signal: effectiveSignal });
+        if (breaker.active) {
+          return {
+            stoppedEarly: true,
+            skippedCooldown: true,
+            verifyRequired: Boolean(breaker.verifyPaused),
+            rateLimited: Boolean(!breaker.verifyPaused && breaker.cooldownActive),
+            cooldownUntil: breaker.cooldownUntil || "",
+            cooldownReason: breaker.cooldownReason || "",
+            stopErrorKind: breaker.stopErrorKind,
+            stopReason: breaker.message,
+            error: breaker.message,
+            accounts: [],
+            articles: [],
+            totalFound: 0,
+            newCount: 0,
+          };
+        }
+        const res = await inspectWeReadAccounts(args.inputs, {
+          outputDir: outDir,
+          ...subsOpt,
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          minReads: typeof args.min_reads === "number" ? args.min_reads : 0,
+          maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
+          maxPages: typeof args.max_pages === "number" ? args.max_pages : 50,
+          startPage: typeof args.start_page === "number" ? args.start_page : 1,
+          delayMs: Math.max(
+            800,
+            typeof args.delay_ms === "number" && Number.isFinite(args.delay_ms) ? args.delay_ms : 2000
+          ),
+          signal: effectiveSignal,
+        });
+        if (isExternalWeReadCircuitBreak(res)) {
+          await recordExternalWeReadCircuitBreak(res, { outputDir: outDir, ...subsOpt }).catch(() => {});
+          await context?.onSubscriptionsChanged?.();
+        }
+        return res;
+      }
+
+      case "weread_sync_articles": {
+        const outDir = args.output_dir || DEFAULT_OUTPUT_DIR;
+        const subsOpt = context?.subscriptionsPath ? { subscriptionsPath: context.subscriptionsPath } : {};
+        const breaker = await readActiveWeReadBreaker({ outputDir: outDir, ...subsOpt, signal: effectiveSignal });
+        if (breaker.active) {
+          return {
+            stoppedEarly: true,
+            skippedCooldown: true,
+            verifyRequired: Boolean(breaker.verifyPaused),
+            rateLimited: Boolean(!breaker.verifyPaused && breaker.cooldownActive),
+            cooldownUntil: breaker.cooldownUntil || "",
+            cooldownReason: breaker.cooldownReason || "",
+            stopErrorKind: breaker.stopErrorKind,
+            stopReason: breaker.message,
+            error: breaker.message,
+            saved: 0,
+            updated: 0,
+            skipped: 0,
+            filteredOut: 0,
+            errors: 0,
+            items: [],
+          };
+        }
+        const res = await syncWeReadAccounts(args.inputs, {
+          outputDir: outDir,
+          ...subsOpt,
+          dateFrom: args.date_from || "",
+          dateTo: args.date_to || "",
+          minReads: typeof args.min_reads === "number" ? args.min_reads : 0,
+          minWords: typeof args.min_words === "number" ? args.min_words : 0,
+          onlyOriginal: Boolean(args.only_original),
+          maxArticles: typeof args.max_articles === "number" ? args.max_articles : 200,
+          maxPages: typeof args.max_pages === "number" ? args.max_pages : 50,
+          startPage: typeof args.start_page === "number" ? args.start_page : 1,
+          delayMs: Math.max(
+            800,
+            typeof args.delay_ms === "number" && Number.isFinite(args.delay_ms) ? args.delay_ms : 2500
+          ),
+          downloadImages: Boolean(args.download_images),
+          saveJsonl: Boolean(args.save_jsonl),
+          force: Boolean(args.force),
+          extraTags: Array.isArray(args.tags) ? args.tags : [],
+          signal: effectiveSignal,
+        });
+        if (isExternalWeReadCircuitBreak(res)) {
+          await recordExternalWeReadCircuitBreak(res, { outputDir: outDir, ...subsOpt }).catch(() => {});
+          await context?.onSubscriptionsChanged?.();
+        }
+        return res;
+      }
+
+      case "manage_wechat_subscriptions": {
+        const outputDir = args.output_dir || DEFAULT_OUTPUT_DIR;
+        const action = args.action;
+        if (action === "list") {
+          return await loadSubscriptions({ outputDir });
+        }
+        if (action === "add") {
+          const out = await addSubscriptions(args.inputs || [], {
+            outputDir,
+            category: args.category || "默认分组",
+            since: args.since || "",
+            signal: effectiveSignal,
+          });
+          if (isExternalWeReadCircuitBreak(out)) {
+            await recordExternalWeReadCircuitBreak(out, { outputDir }).catch(() => {});
+          }
+          await context?.onSubscriptionsChanged?.();
+          return out;
+        }
+        if (action === "remove") {
+          const out = await removeSubscriptionAccount(args.book_id, { outputDir });
+          await context?.onSubscriptionsChanged?.();
+          return out;
+        }
+        if (action === "toggle") {
+          const out = await updateSubscriptionAccount(
+            args.book_id,
+            { enabled: Boolean(args.enabled) },
+            { outputDir }
+          );
+          await context?.onSubscriptionsChanged?.();
+          return out;
+        }
+        if (action === "configure") {
+          const out = await updateSubscriptionConfig(
+            {
+              ...(typeof args.enabled === "boolean" ? { enabled: args.enabled } : {}),
+              ...(typeof args.interval_minutes === "number" ? { intervalMinutes: args.interval_minutes } : {}),
+              ...(typeof args.clear_cooldown === "boolean" ? { clearCooldown: args.clear_cooldown } : {}),
+            },
+            {
+              outputDir,
+              ...(context?.subscriptionsPath ? { subscriptionsPath: context.subscriptionsPath } : {}),
+              requireTransitionOrExplicitClear: true,
+            }
+          );
+          await context?.onSubscriptionsChanged?.();
+          return out;
+        }
+        throw new Error(`Unsupported subscription action: ${action}`);
+      }
+
+      case "sync_wechat_subscriptions": {
+        const res = await runSubscriptionsCheck({
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          ...(context?.subscriptionsPath ? { subscriptionsPath: context.subscriptionsPath } : {}),
+          bookId: args.book_id || "",
+          trigger: "mcp",
+          delayMs:
+            typeof args.delay_ms === "number" && Number.isFinite(args.delay_ms)
+              ? Math.max(800, args.delay_ms)
+              : null,
+          downloadImages: typeof args.download_images === "boolean" ? args.download_images : null,
+          saveJsonl: typeof args.save_jsonl === "boolean" ? args.save_jsonl : null,
+          force: Boolean(args.force),
+          signal: effectiveSignal,
+        });
+        await context?.onSubscriptionsChanged?.();
+        return res;
+      }
+
+      case "mp_admin_login_status": {
+        if (effectiveSignal?.aborted) {
+          throw Object.assign(new Error("用户手动中止任务"), { code: "aborted", errorKind: "aborted" });
+        }
+        const res = args.open_browser
+          ? await openMpAdminLoginWindow({ includeQr: false, signal: effectiveSignal })
+          : await getMpAdminStatus({ probeApi: args.probe_api !== false, signal: effectiveSignal });
+        if (effectiveSignal?.aborted) {
+          throw Object.assign(new Error("用户手动中止任务"), { code: "aborted", errorKind: "aborted" });
+        }
+        return res;
+      }
+
+      case "mp_admin_search_account":
+        return await searchMpAdminAccountsByName(args.query, {
+          count: typeof args.count === "number" ? Math.max(1, Math.min(10, args.count)) : 5,
+          autoLaunch: true,
+          signal: effectiveSignal,
+        });
+
+      case "manage_push_channels": {
+        const action = String(args.action || "list").toLowerCase();
+        if (action === "list") {
+          const cfg = await loadPushConfig();
+          return {
+            settings: cfg.settings,
+            channels: cfg.channels.map((c) => ({
+              id: c.id,
+              name: c.name,
+              type: c.type,
+              enabled: c.enabled,
+              targetHint: maskTargetHint(c),
+              lastSentAt: c.lastSentAt,
+              lastStatus: c.lastStatus,
+              lastError: c.lastError,
+            })),
+            recentHistory: cfg.history.slice(0, 5),
+          };
+        }
+        if (action === "add") {
+          const res = await upsertPushChannel({
+            id: args.id,
+            name: args.name,
+            type: args.type,
+            enabled: args.enabled !== false,
+            webhookUrl: args.webhook_url,
+            secret: args.secret,
+            appToken: args.app_token,
+            topicIds: args.topic_ids,
+            uids: args.uids,
+          });
+          return { ok: true, channel: { ...res.channel, targetHint: maskTargetHint(res.channel) } };
+        }
+        if (action === "toggle") {
+          if (!args.id) throw new Error("toggle 操作必须提供通道 id");
+          return await togglePushChannel(args.id, args.enabled);
+        }
+        if (action === "remove") {
+          if (!args.id) throw new Error("remove 操作必须提供通道 id");
+          return await removePushChannel(args.id);
+        }
+        if (action === "configure") {
+          return await updatePushSettings({
+            ...(typeof args.push_on_new_articles === "boolean" ? { pushOnNewArticles: args.push_on_new_articles } : {}),
+            ...(typeof args.daily_digest_enabled === "boolean" ? { dailyDigestEnabled: args.daily_digest_enabled } : {}),
+            ...(args.daily_digest_time ? { dailyDigestTime: args.daily_digest_time } : {}),
+            ...(args.lookback_hours !== undefined ? { lookbackHours: Number(args.lookback_hours) } : {}),
+          });
+        }
+        if (action === "test") {
+          if (!args.id) throw new Error("test 操作必须提供通道 id");
+          return await sendTestPush(args.id, { signal: effectiveSignal });
+        }
+        throw new Error(`Unsupported push action: ${action}`);
+      }
+
+      case "send_daily_digest":
+        return await runDailyDigestPush({
+          outputDir: args.output_dir || DEFAULT_OUTPUT_DIR,
+          trigger: "mcp",
+          hours: typeof args.hours === "number" ? args.hours : null,
+          accounts: Array.isArray(args.accounts) ? args.accounts : null,
+          maxArticles: typeof args.max_articles === "number" ? args.max_articles : null,
+          channelIds: Array.isArray(args.channel_ids) ? args.channel_ids : [],
+          previewOnly: args.preview_only !== false,
+          signal: effectiveSignal,
+        });
+
+      default:
+        throw new Error(`Unknown tool: ${name}`);
+    }
+  };
+
+  if (requiresWereadCdpLock(name, args)) {
+    return await withLock(
+      { kind: `mcp:${name}`, trigger: "mcp", signal: context?.signal || null },
+      async (lockCtx = {}) => await runTool(lockCtx.signal || context?.signal || null)
+    );
+  }
+  return await runTool(context?.signal || null);
+}
+
+export async function handleJsonRpcMessage(msg, context = {}) {
   if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") {
     return {
       jsonrpc: "2.0",
@@ -606,7 +861,15 @@ export async function handleJsonRpcMessage(msg) {
   const { id, method, params } = msg;
   const isNotification = id === undefined || id === null;
 
-  if (method === "notifications/initialized" || method === "notifications/cancelled") {
+  if (method === "notifications/initialized") {
+    return null;
+  }
+
+  if (method === "notifications/cancelled") {
+    const reqId = params?.requestId;
+    if (reqId !== undefined && reqId !== null) {
+      await context?.onCancelRequest?.(reqId, params?.reason);
+    }
     return null;
   }
 
@@ -634,7 +897,7 @@ export async function handleJsonRpcMessage(msg) {
     const toolName = params?.name;
     const toolArgs = params?.arguments || {};
     try {
-      const output = await executeMcpTool(toolName, toolArgs);
+      const output = await executeMcpTool(toolName, toolArgs, context);
       return {
         jsonrpc: "2.0",
         id,
@@ -644,11 +907,14 @@ export async function handleJsonRpcMessage(msg) {
         },
       };
     } catch (err) {
+      const errPayload = { error: String(err?.message || err) };
+      if (err?.code) errPayload.code = err.code;
+      if (err?.activeTask) errPayload.activeTask = err.activeTask;
       return {
         jsonrpc: "2.0",
         id,
         result: {
-          content: [{ type: "text", text: JSON.stringify({ error: String(err?.message || err) }, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(errPayload, null, 2) }],
           isError: true,
         },
       };

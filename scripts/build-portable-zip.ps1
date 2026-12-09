@@ -42,7 +42,10 @@ $RootFiles = @(
 )
 
 function Copy-CleanTree {
-  param([string]$TargetDir)
+  param(
+    [string]$TargetDir,
+    [switch]$IncludeTests
+  )
   foreach ($f in $RootFiles) {
     $src = Join-Path $ProjectRoot $f
     if (-not (Test-Path -LiteralPath $src)) {
@@ -62,9 +65,23 @@ function Copy-CleanTree {
   Get-ChildItem -LiteralPath (Join-Path $ProjectRoot "public") -File | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $publicDir $_.Name) -Force
   }
+
+  if ($IncludeTests) {
+    $testDir = Join-Path $TargetDir "test"
+    $testE2eDir = Join-Path $testDir "e2e"
+    New-Item -ItemType Directory -Path $testDir -Force | Out-Null
+    New-Item -ItemType Directory -Path $testE2eDir -Force | Out-Null
+
+    Get-ChildItem -LiteralPath (Join-Path $ProjectRoot "test") -Filter "*.mjs" -File | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $testDir $_.Name) -Force
+    }
+    Get-ChildItem -LiteralPath (Join-Path $ProjectRoot "test\e2e") -Filter "*.mjs" -File | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $testE2eDir $_.Name) -Force
+    }
+  }
 }
 
-Copy-CleanTree -TargetDir $SourceStage
+Copy-CleanTree -TargetDir $SourceStage -IncludeTests
 Copy-CleanTree -TargetDir $PortableStage
 
 # Add quick-start text file inside the Windows portable package

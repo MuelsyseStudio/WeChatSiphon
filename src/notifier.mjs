@@ -11,11 +11,12 @@
  * Plus built-in plain-text WeChat group copy formatter ("wechatGroupText") for safe manual paste.
  * All secrets & webhook URLs are stored strictly locally in gitignored `data/push-config.json`.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { ArticleIndexStore } from "./dedup.mjs";
-import { DATA_DIR } from "./weread-cdp.mjs";
+import { DATA_DIR, atomicWriteJson, runWithFileLock } from "./weread-cdp.mjs";
 import { DEFAULT_OUTPUT_DIR } from "./pipeline.mjs";
 
 export const PUSH_CONFIG_PATH = path.join(DATA_DIR, "push-config.json");
@@ -129,70 +130,99 @@ export function maskTargetHint(ch) {
 }
 
 export async function loadPushConfig() {
-  const def = defaultPushConfig();
-  try {
-    const raw = await fs.readFile(PUSH_CONFIG_PATH, "utf8");
-    const parsed = JSON.parse(raw);
-    const s = parsed.settings || {};
-    const timeMatch = String(s.dailyDigestTime || "21:00").match(/^(\d{2}):(\d{2})$/);
-    return {
-      version: "1.0",
-      updated_at: parsed.updated_at || "",
-      settings: {
-        pushOnNewArticles: Boolean(s.pushOnNewArticles),
-        dailyDigestEnabled: Boolean(s.dailyDigestEnabled),
-        syncBeforeDigest: s.syncBeforeDigest !== false,
-        dailyDigestTime: timeMatch ? `${timeMatch[1]}:${timeMatch[2]}` : "21:00",
-        lookbackHours: Math.max(1, Math.min(168, Number(s.lookbackHours) || 24)),
-        maxArticlesPerDigest: Math.max(1, Math.min(50, Number(s.maxArticlesPerDigest) || 20)),
-        excerptChars: Math.max(0, Math.min(600, Number(s.excerptChars ?? 160))),
-        includeSummary: s.includeSummary !== false,
-        onlyAccounts: Array.isArray(s.onlyAccounts) ? s.onlyAccounts.map((x) => String(x).trim()).filter(Boolean) : [],
-        lastDigestDate: String(s.lastDigestDate || ""),
-        lastDigestAt: String(s.lastDigestAt || ""),
-      },
-      channels: Array.isArray(parsed.channels) ? parsed.channels.map(normalizeChannel) : [],
-      history: Array.isArray(parsed.history) ? parsed.history.slice(0, 30) : [],
-    };
-  } catch {
-    return def;
+  const isTransientReadErr = (err) =>
+    err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES";
+  let raw = "";
+  let existed = false;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try {
+      raw = await fs.readFile(PUSH_CONFIG_PATH, "utf8");
+      existed = true;
+      break;
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return defaultPushConfig();
+      }
+      if (isTransientReadErr(err) && attempt < 4) {
+        await new Promise((r) => setTimeout(r, 15 + Math.floor(Math.random() * 16)));
+        continue;
+      }
+      throw err;
+    }
   }
+  if (!existed) {
+    return defaultPushConfig();
+  }
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`推送配置文件格式无效（必须是 JSON 对象）: ${PUSH_CONFIG_PATH}`);
+  }
+  if (parsed.settings !== undefined && (!parsed.settings || typeof parsed.settings !== "object" || Array.isArray(parsed.settings))) {
+    throw new Error(`推送配置文件 settings 字段格式无效: ${PUSH_CONFIG_PATH}`);
+  }
+  if (parsed.channels !== undefined && !Array.isArray(parsed.channels)) {
+    throw new Error(`推送配置文件 channels 字段格式无效: ${PUSH_CONFIG_PATH}`);
+  }
+  if (parsed.history !== undefined && !Array.isArray(parsed.history)) {
+    throw new Error(`推送配置文件 history 字段格式无效: ${PUSH_CONFIG_PATH}`);
+  }
+  const s = parsed.settings || {};
+  const timeMatch = String(s.dailyDigestTime || "21:00").match(/^(\d{2}):(\d{2})$/);
+  return {
+    version: "1.0",
+    updated_at: parsed?.updated_at || "",
+    settings: {
+      pushOnNewArticles: Boolean(s.pushOnNewArticles),
+      dailyDigestEnabled: Boolean(s.dailyDigestEnabled),
+      syncBeforeDigest: s.syncBeforeDigest !== false,
+      dailyDigestTime: timeMatch ? `${timeMatch[1]}:${timeMatch[2]}` : "21:00",
+      lookbackHours: Math.max(1, Math.min(168, Number(s.lookbackHours) || 24)),
+      maxArticlesPerDigest: Math.max(1, Math.min(50, Number(s.maxArticlesPerDigest) || 20)),
+      excerptChars: Math.max(0, Math.min(600, Number(s.excerptChars ?? 160))),
+      includeSummary: s.includeSummary !== false,
+      onlyAccounts: Array.isArray(s.onlyAccounts) ? s.onlyAccounts.map((x) => String(x).trim()).filter(Boolean) : [],
+      lastDigestDate: String(s.lastDigestDate || ""),
+      lastDigestAt: String(s.lastDigestAt || ""),
+    },
+    channels: Array.isArray(parsed?.channels) ? parsed.channels.map(normalizeChannel) : [],
+    history: Array.isArray(parsed?.history) ? parsed.history.slice(0, 30) : [],
+  };
 }
 
 export async function savePushConfig(cfg) {
-  await fs.mkdir(DATA_DIR, { recursive: true });
   cfg.updated_at = getShanghaiNowParts().iso;
-  await fs.writeFile(PUSH_CONFIG_PATH, JSON.stringify(cfg, null, 2), "utf8");
+  await atomicWriteJson(PUSH_CONFIG_PATH, cfg);
   return cfg;
 }
 
 export async function updatePushSettings(patch = {}) {
-  const cfg = await loadPushConfig();
-  const s = cfg.settings;
-  if (typeof patch.pushOnNewArticles === "boolean") s.pushOnNewArticles = patch.pushOnNewArticles;
-  if (typeof patch.dailyDigestEnabled === "boolean") s.dailyDigestEnabled = patch.dailyDigestEnabled;
-  if (typeof patch.syncBeforeDigest === "boolean") s.syncBeforeDigest = patch.syncBeforeDigest;
-  if (typeof patch.dailyDigestTime === "string" && /^\d{2}:\d{2}$/.test(patch.dailyDigestTime.trim())) {
-    s.dailyDigestTime = patch.dailyDigestTime.trim();
-  }
-  if (patch.lookbackHours !== undefined) {
-    s.lookbackHours = Math.max(1, Math.min(168, Number(patch.lookbackHours) || 24));
-  }
-  if (patch.maxArticlesPerDigest !== undefined) {
-    s.maxArticlesPerDigest = Math.max(1, Math.min(50, Number(patch.maxArticlesPerDigest) || 20));
-  }
-  if (patch.excerptChars !== undefined) {
-    s.excerptChars = Math.max(0, Math.min(600, Number(patch.excerptChars)));
-  }
-  if (typeof patch.includeSummary === "boolean") s.includeSummary = patch.includeSummary;
-  if (Array.isArray(patch.onlyAccounts)) {
-    s.onlyAccounts = patch.onlyAccounts.map((x) => String(x).trim()).filter(Boolean);
-  }
-  return await savePushConfig(cfg);
+  return await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+    const cfg = await loadPushConfig();
+    const s = cfg.settings;
+    if (typeof patch.pushOnNewArticles === "boolean") s.pushOnNewArticles = patch.pushOnNewArticles;
+    if (typeof patch.dailyDigestEnabled === "boolean") s.dailyDigestEnabled = patch.dailyDigestEnabled;
+    if (typeof patch.syncBeforeDigest === "boolean") s.syncBeforeDigest = patch.syncBeforeDigest;
+    if (typeof patch.dailyDigestTime === "string" && /^\d{2}:\d{2}$/.test(patch.dailyDigestTime.trim())) {
+      s.dailyDigestTime = patch.dailyDigestTime.trim();
+    }
+    if (patch.lookbackHours !== undefined) {
+      s.lookbackHours = Math.max(1, Math.min(168, Number(patch.lookbackHours) || 24));
+    }
+    if (patch.maxArticlesPerDigest !== undefined) {
+      s.maxArticlesPerDigest = Math.max(1, Math.min(50, Number(patch.maxArticlesPerDigest) || 20));
+    }
+    if (patch.excerptChars !== undefined) {
+      s.excerptChars = Math.max(0, Math.min(600, Number(patch.excerptChars)));
+    }
+    if (typeof patch.includeSummary === "boolean") s.includeSummary = patch.includeSummary;
+    if (Array.isArray(patch.onlyAccounts)) {
+      s.onlyAccounts = patch.onlyAccounts.map((x) => String(x).trim()).filter(Boolean);
+    }
+    return await savePushConfig(cfg);
+  });
 }
 
 export async function upsertPushChannel(input) {
-  const cfg = await loadPushConfig();
   const ch = normalizeChannel(input);
 
   if (ch.type === "wxpusher") {
@@ -206,35 +236,42 @@ export async function upsertPushChannel(input) {
     }
   }
 
-  const idx = cfg.channels.findIndex((c) => c.id === ch.id);
-  if (idx >= 0) {
-    cfg.channels[idx] = {
-      ...cfg.channels[idx],
-      ...ch,
-      createdAt: cfg.channels[idx].createdAt,
-    };
-  } else {
-    cfg.channels.push(ch);
-  }
-  await savePushConfig(cfg);
-  return { channel: idx >= 0 ? cfg.channels[idx] : ch, config: cfg };
+  return await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+    const cfg = await loadPushConfig();
+    const idx = cfg.channels.findIndex((c) => c.id === ch.id);
+    if (idx >= 0) {
+      cfg.channels[idx] = {
+        ...cfg.channels[idx],
+        ...ch,
+        createdAt: cfg.channels[idx].createdAt,
+      };
+    } else {
+      cfg.channels.push(ch);
+    }
+    await savePushConfig(cfg);
+    return { channel: idx >= 0 ? cfg.channels[idx] : ch, config: cfg };
+  });
 }
 
 export async function togglePushChannel(id, enabled) {
-  const cfg = await loadPushConfig();
-  const target = cfg.channels.find((c) => c.id === id);
-  if (!target) throw new Error(`未找到推送通道：${id}`);
-  target.enabled = typeof enabled === "boolean" ? enabled : !target.enabled;
-  await savePushConfig(cfg);
-  return { channel: target, config: cfg };
+  return await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+    const cfg = await loadPushConfig();
+    const target = cfg.channels.find((c) => c.id === id);
+    if (!target) throw new Error(`未找到推送通道：${id}`);
+    target.enabled = typeof enabled === "boolean" ? enabled : !target.enabled;
+    await savePushConfig(cfg);
+    return { channel: target, config: cfg };
+  });
 }
 
 export async function removePushChannel(id) {
-  const cfg = await loadPushConfig();
-  const before = cfg.channels.length;
-  cfg.channels = cfg.channels.filter((c) => c.id !== id);
-  await savePushConfig(cfg);
-  return { removed: before - cfg.channels.length, config: cfg };
+  return await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+    const cfg = await loadPushConfig();
+    const before = cfg.channels.length;
+    cfg.channels = cfg.channels.filter((c) => c.id !== id);
+    await savePushConfig(cfg);
+    return { removed: before - cfg.channels.length, config: cfg };
+  });
 }
 
 export async function getPushSummary() {
@@ -321,10 +358,17 @@ export function chunkTextByUtf8Bytes(text, maxBytes = 3800) {
 /**
  * Extract a clean plain-text excerpt from a saved cleaned Markdown file.
  */
-async function readMarkdownExcerpt(fullPath, maxChars = 160) {
+async function readMarkdownExcerpt(fullPath, maxChars = 160, { signal = null } = {}) {
+  if (signal?.aborted) {
+    throw makeNotifierAbortError();
+  }
   if (!fullPath || maxChars <= 0) return "";
   try {
-    let text = await fs.readFile(fullPath, "utf8");
+    const readOpts = signal ? { encoding: "utf8", signal } : "utf8";
+    let text = await fs.readFile(fullPath, readOpts);
+    if (signal?.aborted) {
+      throw makeNotifierAbortError();
+    }
     // Strip YAML frontmatter
     if (text.startsWith("---")) {
       const end = text.indexOf("\n---", 3);
@@ -353,7 +397,16 @@ async function readMarkdownExcerpt(fullPath, maxChars = 160) {
       plain = `${plain.slice(0, maxChars).trim()}…`;
     }
     return plain;
-  } catch {
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      err?.name === "AbortError" ||
+      err?.code === "ABORT_ERR" ||
+      err?.code === "aborted" ||
+      err?.errorKind === "aborted"
+    ) {
+      throw makeNotifierAbortError();
+    }
     return "";
   }
 }
@@ -389,10 +442,17 @@ export async function buildArticlesDigest({
   includeSummary = true,
   explicitArticles = null,
   titlePrefix = "",
+  signal = null,
 } = {}) {
+  if (signal?.aborted) {
+    throw makeNotifierAbortError();
+  }
   const { date: todayStr, hhmm } = getShanghaiNowParts();
   const store = new ArticleIndexStore(outputDir);
-  await store.load();
+  await store.load({ signal });
+  if (signal?.aborted) {
+    throw makeNotifierAbortError();
+  }
 
   let selected = [];
   if (Array.isArray(explicitArticles) && explicitArticles.length > 0) {
@@ -447,8 +507,14 @@ export async function buildArticlesDigest({
 
   const enriched = [];
   for (const a of selected) {
+    if (signal?.aborted) {
+      throw makeNotifierAbortError();
+    }
     const fullPath = a.relative_path ? path.resolve(store.outputDir, a.relative_path) : "";
-    const excerpt = includeSummary && excerptChars > 0 ? await readMarkdownExcerpt(fullPath, excerptChars) : "";
+    const excerpt = includeSummary && excerptChars > 0 ? await readMarkdownExcerpt(fullPath, excerptChars, { signal }) : "";
+    if (signal?.aborted) {
+      throw makeNotifierAbortError();
+    }
     enriched.push({
       account: a.account || "未知公众号",
       title: a.title || "未命名文章",
@@ -461,6 +527,9 @@ export async function buildArticlesDigest({
       relativePath: a.relative_path || "",
       excerpt,
     });
+  }
+  if (signal?.aborted) {
+    throw makeNotifierAbortError();
   }
 
   // Group by account while preserving order of appearance
@@ -544,12 +613,21 @@ export async function buildArticlesDigest({
 /**
  * Low-level official channel dispatchers
  */
-async function postJson(url, body, timeoutMs = 15000) {
+function makeNotifierAbortError(msg = "推送已中止") {
+  return Object.assign(new Error(msg), { name: "AbortError", code: "aborted" });
+}
+
+async function postJson(url, body, timeoutMs = 15000, { signal = null } = {}) {
+  if (signal?.aborted) {
+    throw makeNotifierAbortError();
+  }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const reqSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json; charset=utf-8" },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: reqSignal,
   });
   const text = await res.text();
   let json = null;
@@ -559,13 +637,19 @@ async function postJson(url, body, timeoutMs = 15000) {
   return { ok: res.ok, status: res.status, json, text };
 }
 
-async function sendToWeCom(ch, markdown) {
+async function sendToWeCom(ch, markdown, { signal = null } = {}) {
   const chunks = chunkTextByUtf8Bytes(markdown, 3800);
   for (const part of chunks) {
-    const r = await postJson(ch.webhookUrl, {
-      msgtype: "markdown",
-      markdown: { content: part },
-    });
+    if (signal?.aborted) throw makeNotifierAbortError();
+    const r = await postJson(
+      ch.webhookUrl,
+      {
+        msgtype: "markdown",
+        markdown: { content: part },
+      },
+      15000,
+      { signal }
+    );
     if (!r.ok || (r.json && Number(r.json.errcode) !== 0)) {
       throw new Error(`企业微信返回错误 (${r.json?.errcode ?? r.status}): ${r.json?.errmsg || r.text.slice(0, 120)}`);
     }
@@ -607,10 +691,11 @@ export function toFeishuCardMarkdown(markdown, cardTitle = "") {
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-async function sendToFeishu(ch, title, markdown) {
+async function sendToFeishu(ch, title, markdown, { signal = null } = {}) {
   const feishuMd = toFeishuCardMarkdown(markdown, title);
   const chunks = chunkTextByUtf8Bytes(feishuMd, 15000);
   for (let i = 0; i < chunks.length; i++) {
+    if (signal?.aborted) throw makeNotifierAbortError();
     const cardTitle = chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title;
     const payload = {
       msg_type: "interactive",
@@ -628,7 +713,7 @@ async function sendToFeishu(ch, title, markdown) {
       payload.timestamp = ts;
       payload.sign = sign;
     }
-    const r = await postJson(ch.webhookUrl, payload);
+    const r = await postJson(ch.webhookUrl, payload, 15000, { signal });
     const code = r.json?.code ?? r.json?.StatusCode;
     if (!r.ok || (code !== undefined && Number(code) !== 0)) {
       throw new Error(`飞书返回错误 (${code ?? r.status}): ${r.json?.msg || r.json?.StatusMessage || r.text.slice(0, 120)}`);
@@ -637,9 +722,10 @@ async function sendToFeishu(ch, title, markdown) {
   return { chunks: chunks.length, message: `已推送 ${chunks.length} 张飞书卡片消息` };
 }
 
-async function sendToDingTalk(ch, title, markdown) {
+async function sendToDingTalk(ch, title, markdown, { signal = null } = {}) {
   const chunks = chunkTextByUtf8Bytes(markdown, 12000);
   for (let i = 0; i < chunks.length; i++) {
+    if (signal?.aborted) throw makeNotifierAbortError();
     let targetUrl = ch.webhookUrl;
     if (ch.secret) {
       const ts = String(Date.now());
@@ -648,13 +734,18 @@ async function sendToDingTalk(ch, title, markdown) {
       );
       targetUrl += (targetUrl.includes("?") ? "&" : "?") + `timestamp=${ts}&sign=${sign}`;
     }
-    const r = await postJson(targetUrl, {
-      msgtype: "markdown",
-      markdown: {
-        title: chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title,
-        text: chunks[i],
+    const r = await postJson(
+      targetUrl,
+      {
+        msgtype: "markdown",
+        markdown: {
+          title: chunks.length > 1 ? `${title} (${i + 1}/${chunks.length})` : title,
+          text: chunks[i],
+        },
       },
-    });
+      15000,
+      { signal }
+    );
     if (!r.ok || (r.json && Number(r.json.errcode) !== 0)) {
       throw new Error(`钉钉返回错误 (${r.json?.errcode ?? r.status}): ${r.json?.errmsg || r.text.slice(0, 120)}`);
     }
@@ -662,7 +753,7 @@ async function sendToDingTalk(ch, title, markdown) {
   return { chunks: chunks.length, message: `已推送 ${chunks.length} 条钉钉 Markdown 消息` };
 }
 
-async function sendToWxPusher(ch, title, markdown) {
+async function sendToWxPusher(ch, title, markdown, { signal = null } = {}) {
   const payload = {
     appToken: ch.appToken,
     content: markdown,
@@ -672,48 +763,57 @@ async function sendToWxPusher(ch, title, markdown) {
     uids: ch.uids || [],
     verifyPayType: 0,
   };
-  const r = await postJson("https://wxpusher.zjiecode.com/api/send/message", payload);
+  const r = await postJson("https://wxpusher.zjiecode.com/api/send/message", payload, 15000, { signal });
   if (!r.ok || (r.json && Number(r.json.code) !== 1000 && r.json.success !== true)) {
     throw new Error(`WxPusher 返回错误 (${r.json?.code ?? r.status}): ${r.json?.msg || r.text.slice(0, 120)}`);
   }
   return { chunks: 1, message: "已推送至个人微信（WxPusher）" };
 }
 
-async function sendToCustomWebhook(ch, payloadObj) {
-  const r = await postJson(ch.webhookUrl, payloadObj);
+async function sendToCustomWebhook(ch, payloadObj, { signal = null } = {}) {
+  const r = await postJson(ch.webhookUrl, payloadObj, 15000, { signal });
   if (!r.ok) {
     throw new Error(`自定义 Webhook 返回 HTTP ${r.status}: ${r.text.slice(0, 120)}`);
   }
   return { chunks: 1, message: `已推送至自定义 Webhook (HTTP ${r.status})` };
 }
 
-export async function dispatchToSingleChannel(ch, { title, markdown, plainText, articles = [], event = "digest" }) {
-  if (ch.type === "wecom") return await sendToWeCom(ch, markdown);
-  if (ch.type === "feishu") return await sendToFeishu(ch, title, markdown);
-  if (ch.type === "dingtalk") return await sendToDingTalk(ch, title, markdown);
-  if (ch.type === "wxpusher") return await sendToWxPusher(ch, title, markdown);
-  return await sendToCustomWebhook(ch, {
-    event,
-    title,
-    generatedAt: getShanghaiNowParts().iso,
-    articleCount: articles.length,
-    markdown,
-    plainText,
-    articles,
-  });
+export async function dispatchToSingleChannel(
+  ch,
+  { title, markdown, plainText, articles = [], event = "digest", signal = null }
+) {
+  if (signal?.aborted) throw makeNotifierAbortError();
+  if (ch.type === "wecom") return await sendToWeCom(ch, markdown, { signal });
+  if (ch.type === "feishu") return await sendToFeishu(ch, title, markdown, { signal });
+  if (ch.type === "dingtalk") return await sendToDingTalk(ch, title, markdown, { signal });
+  if (ch.type === "wxpusher") return await sendToWxPusher(ch, title, markdown, { signal });
+  return await sendToCustomWebhook(
+    ch,
+    {
+      event,
+      title,
+      generatedAt: getShanghaiNowParts().iso,
+      articleCount: articles.length,
+      markdown,
+      plainText,
+      articles,
+    },
+    { signal }
+  );
 }
 
 /**
  * Send a test notification to a saved channel (by id) or an unsaved channel config object.
  */
-export async function sendTestPush(channelIdOrObj) {
+export async function sendTestPush(channelIdOrObj, { signal = null } = {}) {
   const cfg = await loadPushConfig();
   let ch = null;
-  let persistIdx = -1;
+  let persistId = "";
   if (typeof channelIdOrObj === "string") {
-    persistIdx = cfg.channels.findIndex((c) => c.id === channelIdOrObj);
-    if (persistIdx < 0) throw new Error(`未找到推送通道：${channelIdOrObj}`);
-    ch = cfg.channels[persistIdx];
+    const found = cfg.channels.find((c) => c.id === channelIdOrObj);
+    if (!found) throw new Error(`未找到推送通道：${channelIdOrObj}`);
+    ch = found;
+    persistId = found.id;
   } else {
     ch = normalizeChannel(channelIdOrObj);
   }
@@ -729,23 +829,26 @@ export async function sendTestPush(channelIdOrObj) {
   ].join("\n");
   const plainText = `【${title}】\n通道：${ch.name}\n状态：连通成功！后续将按设定自动推送订阅日报。`;
 
+  const persistStatus = async (status, errMsg = "") => {
+    if (!persistId) return;
+    await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+      const latest = await loadPushConfig();
+      const target = latest.channels.find((c) => c.id === persistId);
+      if (!target) return;
+      target.lastSentAt = getShanghaiNowParts().iso;
+      target.lastStatus = status;
+      target.lastError = errMsg;
+      await savePushConfig(latest);
+    });
+  };
+
   try {
-    const res = await dispatchToSingleChannel(ch, { title, markdown, plainText, articles: [], event: "test" });
-    if (persistIdx >= 0) {
-      cfg.channels[persistIdx].lastSentAt = getShanghaiNowParts().iso;
-      cfg.channels[persistIdx].lastStatus = "ok";
-      cfg.channels[persistIdx].lastError = "";
-      await savePushConfig(cfg);
-    }
+    const res = await dispatchToSingleChannel(ch, { title, markdown, plainText, articles: [], event: "test", signal });
+    await persistStatus("ok", "");
     return { ok: true, channelId: ch.id, name: ch.name, type: ch.type, ...res };
   } catch (err) {
     const msg = String(err?.message || err);
-    if (persistIdx >= 0) {
-      cfg.channels[persistIdx].lastSentAt = getShanghaiNowParts().iso;
-      cfg.channels[persistIdx].lastStatus = "error";
-      cfg.channels[persistIdx].lastError = msg;
-      await savePushConfig(cfg);
-    }
+    await persistStatus("error", msg);
     return { ok: false, channelId: ch.id, name: ch.name, type: ch.type, error: msg };
   }
 }
@@ -753,7 +856,10 @@ export async function sendTestPush(channelIdOrObj) {
 /**
  * Push a prepared digest or realtime article list to enabled channels and record history.
  */
-export async function sendDigestToChannels(digest, { channelIds = [], trigger = "manual", kind = "daily_digest" } = {}) {
+export async function sendDigestToChannels(
+  digest,
+  { channelIds = [], trigger = "manual", kind = "daily_digest", signal = null } = {}
+) {
   const cfg = await loadPushConfig();
   const targets =
     Array.isArray(channelIds) && channelIds.length > 0
@@ -772,10 +878,12 @@ export async function sendDigestToChannels(digest, { channelIds = [], trigger = 
 
   const nowIso = getShanghaiNowParts().iso;
   const results = [];
+  const channelUpdates = new Map();
   let sent = 0;
   let failed = 0;
 
   for (const ch of targets) {
+    if (signal?.aborted) break;
     try {
       const res = await dispatchToSingleChannel(ch, {
         title: digest.title,
@@ -783,41 +891,60 @@ export async function sendDigestToChannels(digest, { channelIds = [], trigger = 
         plainText: digest.wechatGroupText,
         articles: digest.articles || [],
         event: kind,
+        signal,
       });
-      ch.lastSentAt = nowIso;
-      ch.lastStatus = "ok";
-      ch.lastError = "";
+      channelUpdates.set(ch.id, { lastSentAt: nowIso, lastStatus: "ok", lastError: "" });
       sent++;
       results.push({ channelId: ch.id, name: ch.name, type: ch.type, ok: true, message: res.message });
     } catch (err) {
       const msg = String(err?.message || err);
-      ch.lastSentAt = nowIso;
-      ch.lastStatus = "error";
-      ch.lastError = msg;
+      channelUpdates.set(ch.id, { lastSentAt: nowIso, lastStatus: "error", lastError: msg });
       failed++;
       results.push({ channelId: ch.id, name: ch.name, type: ch.type, ok: false, error: msg });
+      if (signal?.aborted) break;
     }
   }
 
-  cfg.history.unshift({
-    at: nowIso,
-    trigger,
-    kind,
-    title: digest.title,
-    articleCount: digest.articleCount || 0,
+  if (channelUpdates.size > 0 || !signal?.aborted) {
+    await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+      const latest = await loadPushConfig();
+      for (const [id, upd] of channelUpdates.entries()) {
+        const target = latest.channels.find((c) => c.id === id);
+        if (target) {
+          target.lastSentAt = upd.lastSentAt;
+          target.lastStatus = upd.lastStatus;
+          target.lastError = upd.lastError;
+        }
+      }
+      latest.history.unshift({
+        at: nowIso,
+        trigger,
+        kind,
+        title: digest.title,
+        articleCount: digest.articleCount || 0,
+        sent,
+        failed,
+        ...(signal?.aborted ? { aborted: true } : {}),
+        results,
+      });
+      latest.history = latest.history.slice(0, 30);
+
+      if (kind === "daily_digest" && sent > 0) {
+        latest.settings.lastDigestDate = getShanghaiNowParts().date;
+        latest.settings.lastDigestAt = nowIso;
+      }
+
+      await savePushConfig(latest);
+    });
+  }
+
+  return {
+    ok: !signal?.aborted && failed === 0 && sent > 0,
+    ...(signal?.aborted ? { aborted: true } : {}),
     sent,
     failed,
     results,
-  });
-  cfg.history = cfg.history.slice(0, 30);
-
-  if (kind === "daily_digest" && sent > 0) {
-    cfg.settings.lastDigestDate = getShanghaiNowParts().date;
-    cfg.settings.lastDigestAt = nowIso;
-  }
-
-  await savePushConfig(cfg);
-  return { ok: failed === 0 && sent > 0, sent, failed, results };
+  };
 }
 
 /**
@@ -834,75 +961,133 @@ export async function runDailyDigestPush({
   skipIfEmpty = false,
   syncFirst = null,
   onSyncFirst = null,
+  signal = null,
 } = {}) {
-  const cfg = await loadPushConfig();
-  const s = cfg.settings;
-
-  // Optionally sync subscriptions first so the digest includes today's freshly published articles
-  let syncResult = null;
-  const shouldSyncFirst = !previewOnly && (syncFirst !== null ? Boolean(syncFirst) : Boolean(s.syncBeforeDigest));
-  if (shouldSyncFirst && typeof onSyncFirst === "function") {
-    try {
-      syncResult = await onSyncFirst();
-    } catch {}
-  }
-
-  const digest = await buildArticlesDigest({
-    outputDir,
-    hours: hours ?? s.lookbackHours,
-    accounts: accounts ?? s.onlyAccounts,
-    maxArticles: maxArticles ?? s.maxArticlesPerDigest,
-    excerptChars: s.excerptChars,
-    includeSummary: s.includeSummary,
-  });
-
-  // Always persist the latest local digest file when there are articles
-  let digestFile = "";
-  if (digest.articleCount > 0 && !previewOnly) {
-    digestFile = path.join(digest.outputDir, "00_每日订阅日报.md");
-    await fs.mkdir(digest.outputDir, { recursive: true });
-    await fs.writeFile(digestFile, `${digest.markdown}\n`, "utf8").catch(() => {});
-  }
-
-  if (previewOnly) {
-    return { ok: true, previewOnly: true, digest, digestFile };
-  }
-
-  if (skipIfEmpty && digest.articleCount === 0) {
-    // Still mark today as checked on scheduled trigger so we don't re-fire every minute
-    if (trigger === "scheduled") {
-      cfg.settings.lastDigestDate = getShanghaiNowParts().date;
-      cfg.settings.lastDigestAt = getShanghaiNowParts().iso;
-      await savePushConfig(cfg);
+  const executeDigest = async () => {
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, sent: 0, failed: 0, results: [], error: "推送已中止" };
     }
+    const cfg = await loadPushConfig();
+    const s = cfg.settings;
+
+    // Optionally sync subscriptions first so the digest includes today's freshly published articles
+    let syncResult = null;
+    const shouldSyncFirst = !previewOnly && (syncFirst !== null ? Boolean(syncFirst) : Boolean(s.syncBeforeDigest));
+    if (shouldSyncFirst && typeof onSyncFirst === "function") {
+      try {
+        syncResult = await onSyncFirst();
+      } catch (err) {
+        syncResult = {
+          stoppedEarly: true,
+          error: String(err?.message || err),
+          stopReason: String(err?.message || err),
+        };
+      }
+    }
+
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, sent: 0, failed: 0, results: [], syncResult, error: "推送已中止" };
+    }
+
+    let digest;
+    try {
+      digest = await buildArticlesDigest({
+        outputDir,
+        hours: hours ?? s.lookbackHours,
+        accounts: accounts ?? s.onlyAccounts,
+        maxArticles: maxArticles ?? s.maxArticlesPerDigest,
+        excerptChars: s.excerptChars,
+        includeSummary: s.includeSummary,
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || err?.code === "aborted" || err?.name === "AbortError") {
+        return { ok: false, aborted: true, sent: 0, failed: 0, results: [], syncResult, error: "推送已中止" };
+      }
+      throw err;
+    }
+
+    // Always persist the latest local digest file when there are articles
+    let digestFile = "";
+    if (digest.articleCount > 0 && !previewOnly) {
+      digestFile = path.join(digest.outputDir, "00_每日订阅日报.md");
+      await fs.mkdir(digest.outputDir, { recursive: true });
+      await fs.writeFile(digestFile, `${digest.markdown}\n`, "utf8").catch(() => {});
+    }
+
+    if (previewOnly) {
+      return { ok: true, previewOnly: true, digest, digestFile };
+    }
+
+    if (signal?.aborted) {
+      return { ok: false, aborted: true, sent: 0, failed: 0, results: [], digest, digestFile, syncResult, error: "推送已中止" };
+    }
+
+    if (skipIfEmpty && digest.articleCount === 0) {
+      // Still mark today as checked on scheduled trigger so we don't re-fire every minute
+      if (trigger === "scheduled") {
+        await runWithFileLock(PUSH_CONFIG_PATH, async () => {
+          const latest = await loadPushConfig();
+          latest.settings.lastDigestDate = getShanghaiNowParts().date;
+          latest.settings.lastDigestAt = getShanghaiNowParts().iso;
+          await savePushConfig(latest);
+        });
+      }
+      return {
+        ok: true,
+        skipped: true,
+        reason: "no_new_articles",
+        digest,
+        digestFile,
+        syncResult,
+        sent: 0,
+        failed: 0,
+        results: [],
+      };
+    }
+
+    const pushRes = await sendDigestToChannels(digest, {
+      channelIds,
+      trigger,
+      kind: "daily_digest",
+      signal,
+    });
+    return { ...pushRes, digest, digestFile, syncResult };
+  };
+
+  if (previewOnly || digestAls.getStore()) {
+    return await executeDigest();
+  }
+  if (digestRunning) {
     return {
-      ok: true,
+      ok: false,
       skipped: true,
-      reason: "no_new_articles",
-      digest,
-      digestFile,
-      syncResult,
+      reason: "already_running",
+      error: "已有日报推送任务正在执行，请稍候再试",
       sent: 0,
       failed: 0,
       results: [],
     };
   }
-
-  const pushRes = await sendDigestToChannels(digest, {
-    channelIds,
-    trigger,
-    kind: "daily_digest",
-  });
-  return { ...pushRes, digest, digestFile, syncResult };
+  digestRunning = true;
+  try {
+    return await digestAls.run(true, executeDigest);
+  } finally {
+    digestRunning = false;
+  }
 }
 
 /**
  * Called automatically after `runSubscriptionsCheck` saves new articles when `pushOnNewArticles` is enabled.
  */
-export async function triggerNewArticlesPush(newArticles, { outputDir = DEFAULT_OUTPUT_DIR, trigger = "subscription" } = {}) {
+export async function triggerNewArticlesPush(
+  newArticles,
+  { outputDir = DEFAULT_OUTPUT_DIR, trigger = "subscription", signal = null } = {}
+) {
+  if (signal?.aborted) return null;
   if (!Array.isArray(newArticles) || newArticles.length === 0) return null;
   const cfg = await loadPushConfig();
-  if (!cfg.settings.pushOnNewArticles) return null;
+  if (signal?.aborted || !cfg.settings.pushOnNewArticles) return null;
   const enabled = cfg.channels.filter((c) => c.enabled);
   if (enabled.length === 0) return null;
 
@@ -912,40 +1097,64 @@ export async function triggerNewArticlesPush(newArticles, { outputDir = DEFAULT_
     maxArticles: cfg.settings.maxArticlesPerDigest,
     excerptChars: cfg.settings.excerptChars,
     includeSummary: cfg.settings.includeSummary,
+    signal,
   });
-  return await sendDigestToChannels(digest, { trigger, kind: "realtime_new" });
+  if (signal?.aborted) return null;
+  return await sendDigestToChannels(digest, { trigger, kind: "realtime_new", signal });
+}
+
+let digestRunning = false;
+const digestAls = new AsyncLocalStorage();
+
+export function isDailyDigestRunning() {
+  return digestRunning;
 }
 
 /**
  * Check if the scheduled daily digest should fire right now (called every 60s by web-server.mjs).
  */
-export async function checkAndRunScheduledDailyDigest({ outputDir = DEFAULT_OUTPUT_DIR, logger = null, onSyncFirst = null } = {}) {
-  const cfg = await loadPushConfig();
-  if (!cfg.settings.dailyDigestEnabled) return null;
-  const enabled = cfg.channels.filter((c) => c.enabled);
-  if (enabled.length === 0) return null;
+export async function checkAndRunScheduledDailyDigest({
+  outputDir = DEFAULT_OUTPUT_DIR,
+  logger = null,
+  onSyncFirst = null,
+  signal = null,
+} = {}) {
+  if (digestRunning || signal?.aborted) return null;
+  digestRunning = true;
+  try {
+    return await digestAls.run(true, async () => {
+      const cfg = await loadPushConfig();
+      if (signal?.aborted) return null;
+      if (!cfg.settings.dailyDigestEnabled) return null;
+      const enabled = cfg.channels.filter((c) => c.enabled);
+      if (enabled.length === 0) return null;
 
-  const { date: today, hhmm } = getShanghaiNowParts();
-  if (cfg.settings.lastDigestDate === today) return null;
-  if (hhmm < cfg.settings.dailyDigestTime) return null;
+      const { date: today, hhmm } = getShanghaiNowParts();
+      if (cfg.settings.lastDigestDate === today) return null;
+      if (hhmm < cfg.settings.dailyDigestTime) return null;
 
-  if (logger) {
-    logger(`[每日日报调度] ${hhmm} 触发定时日报推送（近 ${cfg.settings.lookbackHours} 小时）...`);
+      if (logger) {
+        logger(`[每日日报调度] ${hhmm} 触发定时日报推送（近 ${cfg.settings.lookbackHours} 小时）...`);
+      }
+      const res = await runDailyDigestPush({
+        outputDir,
+        trigger: "scheduled",
+        skipIfEmpty: true,
+        onSyncFirst,
+        signal,
+      });
+      if (logger) {
+        if (res.skipped) {
+          logger(`[每日日报调度] 近 ${cfg.settings.lookbackHours} 小时暂无新文章，今日跳过群推送。`);
+        } else {
+          logger(
+            `[每日日报调度] 推送完成（收录 ${res.digest?.articleCount || 0} 篇｜成功 ${res.sent || 0} 个通道｜失败 ${res.failed || 0} 个）`
+          );
+        }
+      }
+      return res;
+    });
+  } finally {
+    digestRunning = false;
   }
-  const res = await runDailyDigestPush({
-    outputDir,
-    trigger: "scheduled",
-    skipIfEmpty: true,
-    onSyncFirst,
-  });
-  if (logger) {
-    if (res.skipped) {
-      logger(`[每日日报调度] 近 ${cfg.settings.lookbackHours} 小时暂无新文章，今日跳过群推送。`);
-    } else {
-      logger(
-        `[每日日报调度] 推送完成（收录 ${res.digest?.articleCount || 0} 篇｜成功 ${res.sent || 0} 个通道｜失败 ${res.failed || 0} 个）`
-      );
-    }
-  }
-  return res;
 }
